@@ -79,7 +79,25 @@ bars to the square cover, and is cached under `$XDG_DATA_HOME/ytm-cli/art/`.
 | `s` | sync playlists from your account |
 | `/` | search YouTube Music (`esc` cancels) |
 | `ctrl+s` | settings |
+| `ctrl+t` | themes |
 | `q` | quit, which stops the music too |
+
+### Themes (`ctrl+t`)
+
+Every base16 scheme from [tinted-theming](https://github.com/tinted-theming/schemes)
+— the collection behind the tinted gallery, 303 of them — plus Textual's default.
+Type to filter, move with the arrows to preview the theme live on the whole app,
+`enter` to keep it, `esc` to put the previous one back. The choice is saved and
+comes back on the next start.
+
+The scheme roles map the usual way: `base00`–`base02` the backgrounds from
+darkest up, `base05` the text, `base0D` (blue) the primary colour and the
+filled seek bar, `base0B` (green) downloaded tracks, `base0A` (yellow) downloads
+in progress, `base09` (orange) the focused border.
+
+The Nix build converts the scheme YAML into one JSON file once, so starting the
+app parses no YAML; from a checkout, `nix develop` points `YTM_BASE16_DIR` at
+the YAML instead.
 
 ### Playlists
 

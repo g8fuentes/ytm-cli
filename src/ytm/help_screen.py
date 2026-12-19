@@ -26,6 +26,7 @@ KEYS = [
     ("s", "sync playlists from your account"),
     ("/", "search YouTube Music"),
     ("ctrl+s", "settings"),
+    ("ctrl+t", "themes · 303 from tinted-theming base16"),
     ("?", "this help"),
     ("q", "quit"),
 ]

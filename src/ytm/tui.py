@@ -42,9 +42,10 @@ try:
 except Exception:
     CoverImage = None
 
-from . import art, auth, download, library, player, search, sync
+from . import art, auth, download, library, player, search, sync, themes
 from .help_screen import HelpScreen
 from .settings_screen import SettingsScreen
+from .theme_screen import ThemeScreen
 
 POLL_SECONDS = 0.5
 LIBRARY_ROW = "All downloads"
@@ -81,6 +82,7 @@ class NowPlaying(Static):
 
     def render_status(self, status: dict, heading: str | None = None) -> None:
         width = max(self.size.width - 1, 20)
+        c = self.app.palette()
         position_in_queue = status.get("playlist_pos")
         nothing_current = position_in_queue is None or position_in_queue < 0
 
@@ -92,7 +94,7 @@ class NowPlaying(Static):
                     "\n",
                     ("press ? for keys", "dim"),
                     "\n\n",
-                    *[("█" * width + "\n", "#303030") for _ in range(BAR_ROWS)],
+                    *[("█" * width + "\n", c["track"]) for _ in range(BAR_ROWS)],
                 )
             )
             return
@@ -111,12 +113,12 @@ class NowPlaying(Static):
         # a solid rectangle rather than a hairline: filled part in colour, the
         # rest as a dark block of the same size
         filled = int(width * min(position or 0, duration or 1) / (duration or 1))
-        row = [("█" * filled, "green"), ("█" * (width - filled) + "\n", "#303030")]
+        row = [("█" * filled, c["fill"]), ("█" * (width - filled) + "\n", c["track"])]
 
         self.update(
             Content.assemble(
                 "\n",
-                (f"{icon}  ", "bold yellow" if paused else "bold green"),
+                (f"{icon}  ", f"bold {c['warn'] if paused else c['ok']}"),
                 (title, "bold"),
                 " " * gap,
                 (times, "bold"),
@@ -143,7 +145,7 @@ class YtmApp(App):
     #playlists { width: 30%; }
     #tracks { width: 1fr; }
     #queue { width: 1fr; }
-    #now { dock: bottom; height: 22%; min-height: 9; padding: 0 1; background: $panel; }
+    #now { dock: bottom; height: 22%; min-height: 9; padding: 0 1; background: $surface; }
     #art { width: auto; min-width: 18; height: 100%; margin: 0 2 0 0; }
     #nowtext { width: 1fr; height: 100%; }
     #sync { dock: bottom; height: 1; display: none; padding: 0 1; }
@@ -170,6 +172,7 @@ class YtmApp(App):
         Binding("c", "clear_queue", "clear"),
         Binding("s", "sync", "sync"),
         Binding("ctrl+s", "settings", "settings"),
+        Binding("ctrl+t", "themes", "themes"),
         Binding("slash", "start_search", "search"),
         Binding("left", "focus_playlists", "playlists", show=False),
         Binding("right", "focus_tracks", "tracks", show=False),
@@ -189,6 +192,9 @@ class YtmApp(App):
         self.art_for: str | None = None
         self.polling = False
         self.refresh_pending = False
+        self.last_snapshot: tuple = ({"running": False}, None)
+        self._palette: dict = {}
+        self._palette_for: str | None = None
         # one pool for the whole app, so the cap holds however many requests pile up
         self.pool = ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS)
 
@@ -210,6 +216,11 @@ class YtmApp(App):
 
     def on_mount(self) -> None:
         self.title = "ytm"
+        for theme in themes.all_themes():
+            self.register_theme(theme)
+        if themes.saved() in self.available_themes:
+            self.theme = themes.saved()
+        self.theme_changed_signal.subscribe(self, self.on_theme_change)
         self.query_one("#playlists", OptionList).border_title = Content("playlists")
         self.query_one("#queue", OptionList).border_title = Content("queue")
         self.load_playlists()
@@ -221,6 +232,39 @@ class YtmApp(App):
     def on_unmount(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)
         player.quit()
+
+    # --- theme ---------------------------------------------------------------
+
+    def palette(self) -> dict:
+        """Colours for the hand-drawn parts, resolved from the active theme.
+
+        CSS takes care of borders and backgrounds; the rows and the seek bar are
+        built as Content, so they need concrete colours, cached per theme.
+        """
+        if self._palette_for != self.theme:
+            v = self.get_css_variables()
+            self._palette = {
+                "ok": v.get("success", "green"),
+                "warn": v.get("warning", "yellow"),
+                "fill": v.get("primary", "green"),
+                # base16 themes carry base02 for this; others fall back to panel
+                "track": v.get("ytm-track") or v.get("panel", "#303030"),
+            }
+            self._palette_for = self.theme
+        return self._palette
+
+    def on_theme_change(self, _theme) -> None:
+        """Repaint everything drawn with concrete colours."""
+        self._palette_for = None
+        self.queue_signature = None
+        self.refresh_tracks()
+        snap, heading = self.last_snapshot
+        if self.query(NowPlaying):
+            self.query_one(NowPlaying).render_status(snap, heading)
+            self.refresh_queue(snap.get("playlist", []))
+
+    def action_themes(self) -> None:
+        self.push_screen(ThemeScreen())
 
     def on_descendant_focus(self, event) -> None:
         if event.widget.id in ("playlists", "tracks", "queue"):
@@ -249,16 +293,17 @@ class YtmApp(App):
     def row_content(self, track: library.Track) -> Content:
         """One track line: icon, title, [percent] while it downloads, artist."""
         percent = self.progress.get(track.video_id)
+        c = self.palette()
         if percent is not None:
-            icon, tone = GETTING, "yellow"
+            icon, tone = GETTING, c["warn"]
         elif track.filepath:  # cheap check; the cached library keeps it honest
-            icon, tone = LOCAL, "green"
+            icon, tone = LOCAL, c["ok"]
         else:
             icon, tone = REMOTE, "dim"
         return Content.assemble(
             (f"{icon} ", tone),
             track.title,
-            (f" [{percent}%]", "yellow") if percent is not None else "",
+            (f" [{percent}%]", c["warn"]) if percent is not None else "",
             (f"  — {track.artist}", "dim") if track.artist else "",
         )
 
@@ -325,6 +370,7 @@ class YtmApp(App):
         found = self.query(NowPlaying)
         if not found:
             return
+        self.last_snapshot = (snap, heading)
         found.first().render_status(snap, heading)
         self.refresh_queue(snap.get("playlist", []))
         if video_id != self.art_for:
@@ -338,6 +384,7 @@ class YtmApp(App):
         self.queue_signature = signature
 
         by_id = library.tracks_by_id()
+        c = self.palette()
         options = []
         for position, entry in enumerate(entries, start=1):
             track = by_id.get(_video_id(entry) or "")
@@ -349,7 +396,7 @@ class YtmApp(App):
             playing = entry.get("current")
             options.append(
                 Content.assemble(
-                    (f"{PLAYING} " if playing else f"{position:>3}. ", "green" if playing else "dim"),
+                    (f"{PLAYING} " if playing else f"{position:>3}. ", c["ok"] if playing else "dim"),
                     (name, "bold") if playing else name,
                 )
             )
