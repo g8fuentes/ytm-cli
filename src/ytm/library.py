@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -109,6 +110,15 @@ def list_tracks() -> list[Track]:
             rows = conn.execute("SELECT * FROM tracks ORDER BY added_at DESC").fetchall()
             _cache["tracks"] = [Track(**dict(r)) for r in rows]
     return _cache["tracks"]
+
+
+def downloaded_tracks() -> list[Track]:
+    """Only tracks with audio on disk: what plays offline."""
+    if "downloaded" not in _cache:
+        _cache["downloaded"] = [
+            t for t in list_tracks() if t.filepath and os.path.exists(t.filepath)
+        ]
+    return _cache["downloaded"]
 
 
 def tracks_by_id() -> dict[str, Track]:

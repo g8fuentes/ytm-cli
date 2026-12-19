@@ -1,58 +1,69 @@
-"""Album art, rendered into the terminal as half-block pixels."""
+"""Album art: fetched once, trimmed to the square cover, cached on disk.
 
+The interface draws it with textual-image, which uses the terminal's own image
+protocol (kitty graphics, or sixel) at full resolution and only falls back to
+coloured half-blocks when the terminal has neither.
+"""
+
+from io import BytesIO
 from pathlib import Path
 
 from . import config
 
-# every YouTube video exposes a thumbnail at a predictable path, so no API call
-THUMB_URL = "https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"
+# every video exposes thumbnails at predictable paths; best first, and the
+# biggest one does not exist for every video
+THUMB_URLS = (
+    "https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
+    "https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+    "https://i.ytimg.com/vi/{video_id}/mqdefault.jpg",
+)
+SIZE = 512
 
 
 def cached_path(video_id: str) -> Path:
-    return config.art_dir() / f"{video_id}.jpg"
+    return config.art_dir() / f"{video_id}.cover.png"
+
+
+def _square_cover(raw: bytes):
+    """Thumbnails are 16:9 or 4:3 frames with the cover in the middle and black
+    bars around it: cut the bars, then keep the centred square."""
+    from PIL import Image
+
+    image = Image.open(BytesIO(raw)).convert("RGB")
+    box = image.convert("L").point(lambda v: 255 if v > 24 else 0).getbbox()
+    if box:
+        image = image.crop(box)
+    side = min(image.size)
+    left = (image.width - side) // 2
+    top = (image.height - side) // 2
+    image = image.crop((left, top, left + side, top + side))
+    return image.resize((SIZE, SIZE))
 
 
 def fetch(video_id: str) -> Path | None:
-    """Download the thumbnail once and keep it on disk."""
+    """The cover on disk, downloading it the first time."""
     path = cached_path(video_id)
     if path.exists() and path.stat().st_size:
         return path
     try:
         import requests
-
-        response = requests.get(
-            THUMB_URL.format(video_id=video_id),
-            timeout=10,
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        if response.status_code != 200 or not response.content:
-            return None
-        path.write_bytes(response.content)
-    except Exception:
+    except ImportError:
         return None
-    return path
-
-
-_rendered: dict[tuple[str, int], object] = {}
-
-
-def pixels(video_id: str, width: int = 14):
-    """A Rich renderable of the art, or None when it cannot be produced.
-
-    The half-cell renderer packs two image rows into one terminal row, so the
-    requested height is doubled to come out square-ish.
-    """
-    key = (video_id, width)
-    if key in _rendered:  # decoding the jpeg on every track change is wasteful
-        return _rendered[key]
-
-    path = cached_path(video_id)
-    if not (path.exists() and path.stat().st_size):
-        return None
-    try:
-        from rich_pixels import Pixels
-
-        _rendered[key] = Pixels.from_image_path(path, resize=(width, width))
-    except Exception:
-        return None
-    return _rendered[key]
+    for url in THUMB_URLS:
+        try:
+            response = requests.get(
+                url.format(video_id=video_id),
+                timeout=10,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+        except Exception:
+            continue
+        # a missing size answers 404 with a grey placeholder; skip it
+        if response.status_code != 200 or len(response.content) < 2000:
+            continue
+        try:
+            _square_cover(response.content).save(path, "PNG")
+        except Exception:
+            continue
+        return path
+    return None

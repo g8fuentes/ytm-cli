@@ -22,7 +22,7 @@ python3.pkgs.buildPythonApplication {
     typer
     rich
     textual
-    rich-pixels
+    textual-image
     pillow
     requests
   ];

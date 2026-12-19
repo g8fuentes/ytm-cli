@@ -122,8 +122,19 @@ def load(target: str, append: bool = False) -> None:
 
 
 def play_next(target: str) -> None:
-    """Put this right after the current entry and start playing it now."""
-    _send(["loadfile", target, "insert-next-play"])
+    """Put this right after the current entry and switch to it immediately.
+
+    insert-next-play is not enough: like append-play it only starts playback
+    when nothing is playing, so the current song would carry on. Inserting and
+    then forcing playlist-next cuts it off.
+    """
+    position = get_property("playlist-pos")
+    # careful: position 0 is falsy but means the first entry is current
+    if position is not None and position >= 0:
+        _send(["loadfile", target, "insert-next"])
+        _send(["playlist-next", "force"])
+    else:
+        _send(["loadfile", target, "append-play"])
     _send(["set_property", "pause", False])
 
 
@@ -238,6 +249,67 @@ def install_exit_cleanup() -> None:
     for signal_number in (signal.SIGHUP, signal.SIGTERM):
         with contextlib.suppress(ValueError, OSError):
             signal.signal(signal_number, handler)
+
+
+SNAPSHOT = (
+    "media-title",
+    "pause",
+    "time-pos",
+    "duration",
+    "volume",
+    "playlist-pos",
+    "playlist-count",
+    "playlist",
+)
+
+
+def snapshot() -> dict:
+    """Everything the interface shows, in one socket round trip.
+
+    Asking property by property costs a connection each, and the interface
+    polls twice a second, so all requests go down one connection tagged with a
+    request_id and the replies are matched back up.
+    """
+    if not is_running():
+        return {"running": False}
+    values: dict = {}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            s.connect(_socket_path())
+            payload = "".join(
+                json.dumps({"command": ["get_property", name], "request_id": index}) + "\n"
+                for index, name in enumerate(SNAPSHOT)
+            )
+            s.sendall(payload.encode())
+            buffer = b""
+            while len(values) < len(SNAPSHOT):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buffer += chunk
+                *lines, buffer = buffer.split(b"\n")
+                for line in lines:
+                    try:
+                        reply = json.loads(line)
+                    except ValueError:
+                        continue
+                    index = reply.get("request_id")
+                    if isinstance(index, int) and 0 <= index < len(SNAPSHOT):
+                        values[SNAPSHOT[index]] = reply.get("data")
+    except OSError:
+        return {"running": False}
+    return {
+        "running": True,
+        "title": values.get("media-title"),
+        "paused": values.get("pause"),
+        "position": values.get("time-pos"),
+        "duration": values.get("duration"),
+        "volume": values.get("volume"),
+        "playlist_pos": values.get("playlist-pos"),
+        "playlist_count": values.get("playlist-count"),
+        "playlist": values.get("playlist") or [],
+    }
 
 
 def status() -> dict:

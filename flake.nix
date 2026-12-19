@@ -44,7 +44,7 @@
                 ps.typer
                 ps.rich
                 ps.textual
-                ps.rich-pixels
+                ps.textual-image
                 ps.pillow
                 ps.requests
               ]))

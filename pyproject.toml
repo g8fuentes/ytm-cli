@@ -13,7 +13,7 @@ dependencies = [
   "typer",
   "rich",
   "textual",
-  "rich-pixels",
+  "textual-image",
   "pillow",
   "requests",
 ]

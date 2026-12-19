@@ -3,10 +3,15 @@
 Track titles come from YouTube and routinely contain square brackets (for
 example "Song [Metal Version]", or unbalanced ones like "Song[Slowed + Reverb[").
 Textual would parse those as markup tags, so every dynamic string here is built
-with Content.assemble, which styles spans without parsing markup at all.
+with Content, which styles spans without parsing markup at all.
+
+Performance notes, since the library runs to thousands of tracks:
+- lists are OptionLists, which draw lines instead of mounting a widget per row;
+- mpv is polled off the UI thread, all properties in one socket round trip;
+- library reads come from an in-memory cache dropped on every write.
 """
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from textual import on, work
@@ -14,17 +19,39 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.content import Content
-from textual.widgets import Footer, Input, ListItem, ListView, Label, ProgressBar, Static
+from textual.widgets import (
+    Input,
+    OptionList,
+    ProgressBar,
+    Static,
+    TabbedContent,
+    TabPane,
+)
 
-from . import art, auth, config, download, library, player, search, sync
+# textual-image probes the terminal for kitty/sixel support at import time,
+# which only works before the app takes the terminal over. The probe divides by
+# the terminal size and can blow up on a terminal that reports none; artwork is
+# not worth crashing over, so the player just goes without it then.
+import logging
+
+# an unanswered probe is handled inside textual-image but logged as a warning
+# with a full traceback, which would flash on screen before the interface
+logging.getLogger("textual_image").setLevel(logging.ERROR)
+try:
+    from textual_image.widget import Image as CoverImage
+except Exception:
+    CoverImage = None
+
+from . import art, auth, download, library, player, search, sync
+from .help_screen import HelpScreen
 from .settings_screen import SettingsScreen
 
 POLL_SECONDS = 0.5
 LIBRARY_ROW = "All downloads"
-DOWNLOAD_WORKERS = 4
-PANES = ("#playlists", "#tracks", "#queue")
+DOWNLOAD_WORKERS = 8
 # how long to let a stream resolve before assuming it will not start
 STREAM_GRACE = 8.0
+BAR_ROWS = 2
 
 PLAYING, PAUSED, IDLE = "▶", "‖", "·"
 LOCAL, REMOTE, GETTING = "●", "○", "↓"
@@ -41,21 +68,31 @@ def _fit(text: str, width: int) -> str:
     return text[: width - 1] + "…"
 
 
+def _video_id(entry: dict) -> str | None:
+    """mpv knows a stream URL or a local path; both carry the video id."""
+    name = entry.get("filename", "")
+    if "v=" in name:
+        return name.rsplit("v=", 1)[-1][:11]
+    return Path(name).stem or None
+
+
 class NowPlaying(Static):
-    """The live player text; refreshed on a timer."""
+    """Title, counters and a thick seek bar; redrawn from each mpv snapshot."""
 
     def render_status(self, status: dict, heading: str | None = None) -> None:
-        width = max(self.size.width - 2, 20)
-
+        width = max(self.size.width - 1, 20)
         position_in_queue = status.get("playlist_pos")
         nothing_current = position_in_queue is None or position_in_queue < 0
+
         if not status.get("running") or not status.get("playlist_count") or nothing_current:
             self.update(
                 Content.assemble(
                     "\n",
                     (f"{IDLE}  Nothing playing", "dim"),
+                    "\n",
+                    ("press ? for keys", "dim"),
                     "\n\n",
-                    ("─" * width, "dim"),
+                    *[("█" * width + "\n", "#303030") for _ in range(BAR_ROWS)],
                 )
             )
             return
@@ -67,29 +104,26 @@ class NowPlaying(Static):
         count = status.get("playlist_count") or 0
         volume = int(status.get("volume") or 0)
 
-        # "Artist — Title" when the library knows the track, else mpv's own title
-        name = heading or status.get("title") or "?"
         icon = PAUSED if paused else PLAYING
-        title = _fit(name, width - len(times) - 4)
+        title = _fit(heading or status.get("title") or "?", width - len(times) - 5)
         gap = max(width - len(icon) - 2 - len(title) - len(times), 1)
 
-        # the seek bar spans everything left after the counters
-        meta = f"{index}/{count}   vol {volume}"
-        bar_width = max(width - len(meta) - 3, 10)
-        filled = int(bar_width * min(position or 0, duration or 1) / (duration or 1))
-        bar = "━" * filled + "╸" + "─" * max(bar_width - filled - 1, 0)
+        # a solid rectangle rather than a hairline: filled part in colour, the
+        # rest as a dark block of the same size
+        filled = int(width * min(position or 0, duration or 1) / (duration or 1))
+        row = [("█" * filled, "green"), ("█" * (width - filled) + "\n", "#303030")]
 
         self.update(
             Content.assemble(
                 "\n",
-                (f"{icon}  ", "bold green" if not paused else "bold yellow"),
+                (f"{icon}  ", "bold yellow" if paused else "bold green"),
                 (title, "bold"),
                 " " * gap,
-                (times, "dim"),
+                (times, "bold"),
+                "\n",
+                (f"   track {index} of {count}   ·   volume {volume}", "dim"),
                 "\n\n",
-                (bar[:filled], "green"),
-                (bar[filled:], "dim"),
-                ("   " + meta, "dim"),
+                *(row * BAR_ROWS),
             )
         )
 
@@ -97,13 +131,20 @@ class NowPlaying(Static):
 class YtmApp(App):
     """Keyboard-driven YouTube Music player."""
 
-    # ctrl+s opens settings instead, so the default palette binding is off
+    # ctrl+s opens settings and ctrl+p plays a playlist, so the palette is off
     ENABLE_COMMAND_PALETTE = False
 
     CSS = """
-    Footer { dock: top; height: 3; padding: 1 2; background: $panel; }
-    #now { dock: bottom; height: 20%; min-height: 6; background: $panel; padding: 0 1; }
-    #art { width: 16; height: 100%; padding: 0 1 0 0; }
+    #tabs { height: 1fr; }
+    TabPane { padding: 0; }
+    #library { height: 1fr; }
+    OptionList { height: 1fr; border: round $panel-lighten-2; background: $surface; }
+    OptionList:focus { border: round $accent; }
+    #playlists { width: 30%; }
+    #tracks { width: 1fr; }
+    #queue { width: 1fr; }
+    #now { dock: bottom; height: 22%; min-height: 9; padding: 0 1; background: $panel; }
+    #art { width: auto; min-width: 18; height: 100%; margin: 0 2 0 0; }
     #nowtext { width: 1fr; height: 100%; }
     #sync { dock: bottom; height: 1; display: none; padding: 0 1; }
     #sync.visible { display: block; }
@@ -111,13 +152,11 @@ class YtmApp(App):
     #syncbar { width: 1fr; }
     #search { dock: bottom; display: none; border: round $accent; }
     #search.visible { display: block; }
-    #panes { height: 1fr; }
-    #playlists { width: 26%; border: round $primary; }
-    #tracks { width: 1fr; border: round $primary; }
-    #queue { width: 32%; border: round $accent; }
     """
 
     BINDINGS = [
+        Binding("tab", "switch_tab", "tabs", priority=True),
+        Binding("question_mark", "help", "keys"),
         Binding("space", "play_pause", "play/pause"),
         Binding("n", "next_track", "next"),
         Binding("b", "prev_track", "prev"),
@@ -132,63 +171,75 @@ class YtmApp(App):
         Binding("s", "sync", "sync"),
         Binding("ctrl+s", "settings", "settings"),
         Binding("slash", "start_search", "search"),
-        Binding("left", "focus_left", "left"),
-        Binding("right", "focus_right", "right"),
+        Binding("left", "focus_playlists", "playlists", show=False),
+        Binding("right", "focus_tracks", "tracks", show=False),
         Binding("escape", "cancel_search", "cancel", show=False),
         Binding("q", "quit", "quit"),
     ]
 
     def __init__(self) -> None:
         super().__init__()
-        self.tracks: list[library.Track] = []
         self.rows: list[str] = []
+        self.tracks: list[library.Track] = []
+        self.track_index: dict[str, int] = {}
         self.current_row: str | None = None
-        self.queue_signature: tuple | None = None
-        self.pane = 0
+        self.pane = "playlists"
         self.progress: dict[str, int] = {}
-        self.row_labels: dict[str, Label] = {}
+        self.queue_signature: tuple | None = None
         self.art_for: str | None = None
+        self.polling = False
+        self.refresh_pending = False
+        # one pool for the whole app, so the cap holds however many requests pile up
+        self.pool = ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS)
 
     def compose(self) -> ComposeResult:
-        yield Footer()
-        with Horizontal(id="panes"):
-            yield ListView(id="playlists")
-            yield ListView(id="tracks")
-            yield ListView(id="queue")
+        with TabbedContent(id="tabs", initial="tab-library"):
+            with TabPane("Playlists", id="tab-library"):
+                with Horizontal(id="library"):
+                    yield OptionList(id="playlists")
+                    yield OptionList(id="tracks")
+            with TabPane("Queue", id="tab-queue"):
+                yield OptionList(id="queue")
         yield Input(placeholder="Search YouTube Music...", id="search")
         with Horizontal(id="sync"):
             yield Static(id="synclabel")
             yield ProgressBar(id="syncbar", total=100, show_eta=False)
         with Horizontal(id="now"):
-            yield Static(id="art")
+            yield CoverImage(id="art") if CoverImage else Static(id="art")
             yield NowPlaying(id="nowtext")
 
     def on_mount(self) -> None:
         self.title = "ytm"
-        self.query_one("#playlists", ListView).border_title = Content("playlists")
-        self.query_one("#queue", ListView).border_title = Content("queue")
+        self.query_one("#playlists", OptionList).border_title = Content("playlists")
+        self.query_one("#queue", OptionList).border_title = Content("queue")
         self.load_playlists()
         self.set_interval(POLL_SECONDS, self.poll_player)
-        self.focus_pane(0)
+        self.query_one("#playlists", OptionList).focus()
         if not auth.is_logged_in():
             self.notify("Not logged in. Run 'ytm auth login', then press s.", timeout=6)
 
-    # --- data ---------------------------------------------------------
+    def on_unmount(self) -> None:
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        player.quit()
+
+    def on_descendant_focus(self, event) -> None:
+        if event.widget.id in ("playlists", "tracks", "queue"):
+            self.pane = event.widget.id
+
+    # --- library ---------------------------------------------------------
 
     def load_playlists(self) -> None:
-        names = [row["name"] for row in library.list_playlists()]
-        self.rows = [LIBRARY_ROW, *names]
-        listing = self.query_one("#playlists", ListView)
-        keep = listing.index or 0
-        listing.clear()
-        for name in self.rows:
-            listing.append(ListItem(Label(Content(name))))
-        listing.index = min(keep, len(self.rows) - 1)
-        self.show_row(self.rows[listing.index])
+        self.rows = [LIBRARY_ROW, *(row["name"] for row in library.list_playlists())]
+        listing = self.query_one("#playlists", OptionList)
+        keep = listing.highlighted or 0
+        listing.set_options([Content(name) for name in self.rows])
+        listing.highlighted = min(keep, len(self.rows) - 1)
+        if self.current_row not in self.rows:
+            self.show_row(self.rows[0])
 
     def tracks_for(self, row: str) -> list[library.Track]:
         if row == LIBRARY_ROW:
-            return library.list_tracks()
+            return library.downloaded_tracks()
         return library.playlist_tracks(row)
 
     def show_row(self, row: str) -> None:
@@ -198,15 +249,14 @@ class YtmApp(App):
     def row_content(self, track: library.Track) -> Content:
         """One track line: icon, title, [percent] while it downloads, artist."""
         percent = self.progress.get(track.video_id)
-        local = download.has_file(track)
         if percent is not None:
-            icon, tone = f"{GETTING} ", "yellow"
-        elif local:
-            icon, tone = f"{LOCAL} ", "green"
+            icon, tone = GETTING, "yellow"
+        elif track.filepath:  # cheap check; the cached library keeps it honest
+            icon, tone = LOCAL, "green"
         else:
-            icon, tone = f"{REMOTE} ", "dim"
+            icon, tone = REMOTE, "dim"
         return Content.assemble(
-            (icon, tone),
+            (f"{icon} ", tone),
             track.title,
             (f" [{percent}%]", "yellow") if percent is not None else "",
             (f"  — {track.artist}", "dim") if track.artist else "",
@@ -214,162 +264,182 @@ class YtmApp(App):
 
     def set_tracks(self, tracks: list[library.Track], label: str) -> None:
         self.tracks = tracks
-        self.row_labels = {}
-        listing = self.query_one("#tracks", ListView)
-        listing.clear()
+        self.track_index = {t.video_id: i for i, t in enumerate(tracks)}
+        listing = self.query_one("#tracks", OptionList)
+        keep = listing.highlighted
+        listing.set_options([self.row_content(t) for t in tracks])
         listing.border_title = Content(f"{label} ({len(tracks)})")
-        for track in tracks:
-            row = Label(self.row_content(track))
-            self.row_labels[track.video_id] = row
-            listing.append(ListItem(row))
+        if keep is not None and tracks:
+            listing.highlighted = min(keep, len(tracks) - 1)
 
     def update_row(self, video_id: str) -> None:
-        """Repaint a single line, so progress never rebuilds the whole list."""
-        row = self.row_labels.get(video_id)
-        track = next((t for t in self.tracks if t.video_id == video_id), None)
-        if row is not None and track is not None:
-            row.update(self.row_content(track))
+        """Repaint one line in place; progress never rebuilds the list."""
+        index = self.track_index.get(video_id)
+        if index is None or index >= len(self.tracks):
+            return
+        track = library.get_track(video_id) or self.tracks[index]
+        self.tracks[index] = track
+        self.query_one("#tracks", OptionList).replace_option_prompt_at_index(
+            index, self.row_content(track)
+        )
 
-    # --- queue view ------------------------------------------------------
+    def refresh_tracks(self) -> None:
+        if self.current_row:
+            self.show_row(self.current_row)
 
-    def refresh_queue(self) -> None:
-        entries = player.playlist()
-        listing = self.query_one("#queue", ListView)
-        listing.border_title = Content(f"queue ({len(entries)})")
-        # only rebuild when the queue actually changed; it is polled twice a second
-        current = next((i for i, e in enumerate(entries) if e.get("current")), None)
-        signature = (len(entries), current)
+    def schedule_refresh(self) -> None:
+        """Coalesce the burst of refreshes a parallel download batch produces."""
+        if not self.refresh_pending:
+            self.refresh_pending = True
+            self.set_timer(0.6, self._do_refresh)
+
+    def _do_refresh(self) -> None:
+        self.refresh_pending = False
+        self.refresh_tracks()
+
+    # --- player view -----------------------------------------------------
+
+    def poll_player(self) -> None:
+        if not self.polling:  # never stack polls up behind a slow one
+            self.polling = True
+            self.poll_worker()
+
+    @work(thread=True, group="poll")
+    def poll_worker(self) -> None:
+        try:
+            snap = player.snapshot()
+            current = next((e for e in snap.get("playlist", []) if e.get("current")), None)
+            video_id = _video_id(current) if current else None
+            heading = None
+            if video_id:
+                track = library.tracks_by_id().get(video_id)
+                if track:
+                    heading = f"{track.artist} — {track.title}" if track.artist else track.title
+            self.call_from_thread(self.apply_snapshot, snap, video_id, heading)
+        except Exception:
+            pass  # the app may be shutting down underneath us
+        finally:
+            self.polling = False
+
+    def apply_snapshot(self, snap: dict, video_id: str | None, heading: str | None) -> None:
+        found = self.query(NowPlaying)
+        if not found:
+            return
+        found.first().render_status(snap, heading)
+        self.refresh_queue(snap.get("playlist", []))
+        if video_id != self.art_for:
+            self.art_for = video_id
+            self.show_art(video_id)
+
+    def refresh_queue(self, entries: list[dict]) -> None:
+        signature = tuple((e.get("id"), bool(e.get("current"))) for e in entries)
         if signature == self.queue_signature:
             return
         self.queue_signature = signature
 
         by_id = library.tracks_by_id()
-        listing.clear()
+        options = []
         for position, entry in enumerate(entries, start=1):
-            name = entry.get("title") or ""
-            if not name:
-                filename = entry.get("filename", "")
-                stem = Path(filename).stem
-                track = by_id.get(stem) or by_id.get(filename.rsplit("v=", 1)[-1])
-                name = track.title if track else stem or filename
+            track = by_id.get(_video_id(entry) or "")
+            name = (
+                f"{track.artist} — {track.title}"
+                if track and track.artist
+                else (track.title if track else entry.get("title") or entry.get("filename", "?"))
+            )
             playing = entry.get("current")
-            listing.append(
-                ListItem(
-                    Label(
-                        Content.assemble(
-                            (f"{PLAYING} " if playing else f"{position}. ", "green" if playing else "dim"),
-                            name,
-                        )
-                    )
+            options.append(
+                Content.assemble(
+                    (f"{PLAYING} " if playing else f"{position:>3}. ", "green" if playing else "dim"),
+                    (name, "bold") if playing else name,
                 )
             )
-
-    def on_unmount(self) -> None:
-        player.quit()
-
-    def current_video_id(self) -> str | None:
-        """Work out what mpv is on, from either a stream URL or a local path."""
-        for entry in player.playlist():
-            if entry.get("current"):
-                name = entry.get("filename", "")
-                if "v=" in name:
-                    return name.rsplit("v=", 1)[-1][:11]
-                return Path(name).stem or None
-        return None
-
-    def poll_player(self) -> None:
-        # the timer can outlive the widgets for one tick while the app shuts down
-        found = self.query(NowPlaying)
-        if not found:
-            return
-
-        video_id = self.current_video_id()
-        heading = None
-        if video_id:
-            track = library.get_track(video_id)
-            if track:
-                heading = f"{track.artist} — {track.title}" if track.artist else track.title
-
-        found.first().render_status(player.status(), heading)
-        self.refresh_queue()
-        if video_id != self.art_for:
-            self.art_for = video_id
-            self.show_art(video_id)
+        listing = self.query_one("#queue", OptionList)
+        listing.set_options(options)
+        listing.border_title = Content(f"queue ({len(entries)})")
+        self.query_one(TabbedContent).get_tab("tab-queue").label = Content(
+            f"Queue ({len(entries)})"
+        )
 
     def show_art(self, video_id: str | None) -> None:
-        panel = self.query_one("#art", Static)
-        if not video_id:
-            panel.update("")
+        if CoverImage is None:
             return
-        image = art.pixels(video_id, width=14)
-        if image is None:
-            panel.update("")
-            self.cache_art(video_id)  # not on disk yet; fetch for next time
+        cover = self.query_one("#art", CoverImage)
+        path = art.cached_path(video_id) if video_id else None
+        if path and path.exists():
+            cover.image = str(path)
         else:
-            panel.update(image)
+            cover.image = None
+            if video_id:
+                self.fetch_art(video_id)
 
     @work(thread=True, group="art")
-    def cache_art(self, video_id: str) -> None:
-        if art.fetch(video_id):
-            self.call_from_thread(self.redraw_art, video_id)
+    def fetch_art(self, video_id: str) -> None:
+        path = art.fetch(video_id)
+        if path:
+            self.call_from_thread(self._art_ready, video_id, str(path))
 
-    def redraw_art(self, video_id: str) -> None:
-        if self.art_for == video_id:
-            image = art.pixels(video_id, width=14)
-            if image is not None:
-                self.query_one("#art", Static).update(image)
+    def _art_ready(self, video_id: str, path: str) -> None:
+        if CoverImage is not None and self.art_for == video_id:
+            self.query_one("#art", CoverImage).image = path
 
-    # --- navigation ---------------------------------------------------
+    # --- navigation -------------------------------------------------------
 
-    def focus_pane(self, index: int) -> None:
-        # tracked explicitly: deriving it from self.focused is unreliable, an
-        # empty pane does not always report itself as the focused widget
-        self.pane = max(0, min(index, len(PANES) - 1))
-        self.query_one(PANES[self.pane], ListView).focus()
+    def action_switch_tab(self) -> None:
+        tabs = self.query_one(TabbedContent)
+        if tabs.active == "tab-library":
+            tabs.active = "tab-queue"
+            self.query_one("#queue", OptionList).focus()
+        else:
+            tabs.active = "tab-library"
+            self.query_one("#tracks", OptionList).focus()
 
-    def action_focus_left(self) -> None:
-        self.focus_pane(self.pane - 1)
+    def show_library_tab(self) -> None:
+        self.query_one(TabbedContent).active = "tab-library"
 
-    def action_focus_right(self) -> None:
-        self.focus_pane(self.pane + 1)
+    def action_focus_playlists(self) -> None:
+        self.show_library_tab()
+        self.query_one("#playlists", OptionList).focus()
 
-    @on(ListView.Selected, "#playlists")
-    def open_row(self, event: ListView.Selected) -> None:
+    def action_focus_tracks(self) -> None:
+        self.show_library_tab()
+        self.query_one("#tracks", OptionList).focus()
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen())
+
+    @on(OptionList.OptionSelected, "#playlists")
+    def open_row(self, event: OptionList.OptionSelected) -> None:
         """Enter opens a playlist. Arrowing through them loads nothing."""
-        index = event.list_view.index
-        if index is None or index >= len(self.rows):
-            return
-        self.show_row(self.rows[index])
-        self.focus_pane(1)
+        if event.option_index < len(self.rows):
+            self.show_row(self.rows[event.option_index])
+            self.query_one("#tracks", OptionList).highlighted = 0 if self.tracks else None
+            self.query_one("#tracks", OptionList).focus()
 
-    def action_play_all(self) -> None:
-        """Play the open playlist from end to end."""
-        if not self.tracks:
-            return
-        self.stream_all(self.tracks)
+    @on(OptionList.OptionSelected, "#tracks")
+    def play_one_track(self, event: OptionList.OptionSelected) -> None:
+        if event.option_index < len(self.tracks):
+            self.play_now(self.tracks[event.option_index])
 
-    @on(ListView.Selected, "#tracks")
-    def play_one_track(self, event: ListView.Selected) -> None:
-        index = event.list_view.index
-        if index is not None and index < len(self.tracks):
-            self.play_now(self.tracks[index])
+    @on(OptionList.OptionSelected, "#queue")
+    def jump_in_queue(self, event: OptionList.OptionSelected) -> None:
+        self.jump_to(event.option_index)
 
-    @on(ListView.Selected, "#queue")
-    def jump_in_queue(self, event: ListView.Selected) -> None:
-        index = event.list_view.index
-        if index is not None:
-            player.set_property("playlist-pos", index)
+    @work(thread=True, group="playback")
+    def jump_to(self, index: int) -> None:
+        player.set_property("playlist-pos", index)
+        player.set_property("pause", False)
 
-    # --- playback -------------------------------------------------------
+    # --- playback -----------------------------------------------------------
 
     def target_for(self, track: library.Track) -> str:
         return track.filepath if download.has_file(track) else player.stream_url(track.video_id)
 
     def play_now(self, track: library.Track) -> None:
-        """Start a track at once: stream it rather than waiting on a download."""
+        """Cut the current song off and play this one, fetching it to disk too."""
         self.queue_signature = None
         self.send_to_player(self.target_for(track), [])
         if not download.has_file(track):
+            self.start_downloads([track])
             self.set_timer(STREAM_GRACE, lambda: self.warn_if_stalled(track.title))
 
     @work(thread=True, group="playback")
@@ -380,19 +450,18 @@ class YtmApp(App):
             for target in rest:
                 player.playlist_append(target)
         else:
+            # insert-next-play jumps straight to it: the current song stops now
             player.play_next(first)
 
     def warn_if_stalled(self, title: str) -> None:
         """A stream that never starts is usually YouTube throttling yt-dlp."""
-        status = player.status()
+        status = player.snapshot()
         if not status.get("running"):
             return
         started = (status.get("position") or 0) > 0
-        current = (status.get("playlist_pos") or -1) >= 0
-        if not started and not current:
+        if not started:
             self.notify(
-                f"Could not start {title}. YouTube may be throttling; "
-                "try again, or let the playlist cache itself.",
+                f"Could not start {title}. YouTube may be throttling; try again.",
                 markup=False,
                 severity="warning",
                 timeout=6,
@@ -406,6 +475,17 @@ class YtmApp(App):
             self.target_for(tracks[0]), [self.target_for(t) for t in tracks[1:]]
         )
         self.set_timer(STREAM_GRACE, lambda: self.warn_if_stalled(tracks[0].title))
+
+    def action_play_all(self) -> None:
+        """Play the open playlist from end to end."""
+        self.stream_all(self.tracks)
+
+    def action_play_liked(self) -> None:
+        tracks = library.playlist_tracks(sync.LIKED_NAME)
+        if not tracks:
+            self.notify(f"No '{sync.LIKED_NAME}' yet — press s to sync.", severity="warning")
+            return
+        self.stream_all(tracks)
 
     # these are no-ops with no player, and would otherwise block the UI while
     # mpv starts up just to receive them
@@ -438,13 +518,6 @@ class YtmApp(App):
             player.clear_queue()
             self.queue_signature = None
 
-    def action_play_liked(self) -> None:
-        tracks = library.playlist_tracks(sync.LIKED_NAME)
-        if not tracks:
-            self.notify(f"No '{sync.LIKED_NAME}' yet — press s to sync.", severity="warning")
-            return
-        self.stream_all(tracks)
-
     def action_queue_selected(self) -> None:
         track = self.selected_track()
         if track is None:
@@ -456,104 +529,99 @@ class YtmApp(App):
     def append_to_player(self, target: str) -> None:
         player.playlist_append(target)
 
-    # --- background downloads ---------------------------------------------
+    # --- downloads ------------------------------------------------------------
 
     def selected_track(self) -> library.Track | None:
-        index = self.query_one("#tracks", ListView).index
+        index = self.query_one("#tracks", OptionList).highlighted
         if index is None or index >= len(self.tracks):
             return None
         return self.tracks[index]
 
     def selected_row_tracks(self) -> list[library.Track]:
-        index = self.query_one("#playlists", ListView).index
+        index = self.query_one("#playlists", OptionList).highlighted
         if index is None or index >= len(self.rows):
             return []
         return self.tracks_for(self.rows[index])
 
-    def action_download_selected(self) -> None:
-        """On the playlists pane: the whole playlist. On tracks: just that one."""
-        if self.pane == 0:
-            targets = self.selected_row_tracks()
-        else:
-            track = self.selected_track()
-            targets = [track] if track else []
+    def targets(self) -> list[library.Track]:
+        """d and x act on the whole playlist from the left list, else one track."""
+        if self.pane == "playlists":
+            return self.selected_row_tracks()
+        track = self.selected_track()
+        return [track] if track else []
 
-        queued = [
-            t for t in targets if not download.has_file(t) and t.video_id not in self.progress
-        ]
+    def action_download_selected(self) -> None:
+        queued = self.start_downloads(self.targets())
         if not queued:
             self.notify("Nothing left to download here.", timeout=2)
-            return
-        for track in queued:
+        elif queued > 1:
+            self.notify(f"Downloading {queued} tracks, {DOWNLOAD_WORKERS} at a time.", timeout=3)
+
+    def start_downloads(self, tracks: list[library.Track]) -> int:
+        fresh = [
+            t for t in tracks if not download.has_file(t) and t.video_id not in self.progress
+        ]
+        for track in fresh:
             self.progress[track.video_id] = 0
             self.update_row(track.video_id)
-        self.download_many(queued)
+            self.pool.submit(self._fetch, track)
+        return len(fresh)
+
+    def _fetch(self, track: library.Track) -> None:
+        """Runs on the shared pool, DOWNLOAD_WORKERS at a time."""
+        last = -1
+
+        def on_progress(percent: int) -> None:
+            nonlocal last
+            if percent != last:  # the hook fires per chunk; repaint on change only
+                last = percent
+                self.progress[track.video_id] = percent
+                self._from_thread(self.update_row, track.video_id)
+
+        try:
+            download.download(track.video_id, track.title, track.artist, on_progress)
+        except Exception as exc:
+            self._from_thread(
+                self.notify, f"{track.title}: {exc}", markup=False, severity="error"
+            )
+        finally:
+            self.progress.pop(track.video_id, None)
+            self._from_thread(self.update_row, track.video_id)
+            if self.current_row == LIBRARY_ROW:
+                self._from_thread(self.schedule_refresh)
+
+    def _from_thread(self, callback, *args, **kwargs) -> None:
+        try:
+            self.call_from_thread(callback, *args, **kwargs)
+        except Exception:
+            pass  # the app closed while a download was finishing
 
     def action_remove_download(self) -> None:
-        """On the playlists pane: every download in it. On tracks: just that one."""
-        if self.pane == 0:
-            targets = self.selected_row_tracks()
-        else:
-            track = self.selected_track()
-            targets = [track] if track else []
-
-        removed = sum(1 for t in targets if download.remove(t.video_id))
+        removed = sum(1 for t in self.targets() if download.remove(t.video_id))
         if removed:
             self.notify(f"Removed {removed} download(s).", timeout=3)
             self.refresh_tracks()
         else:
             self.notify("Nothing downloaded here.", timeout=2)
 
+    # --- settings ---------------------------------------------------------------
+
     def action_settings(self) -> None:
         self.push_screen(SettingsScreen(), self.after_settings)
 
     def after_settings(self, result: str | None) -> None:
+        library.invalidate()
         if result == "reset":
             self.progress.clear()
             self.art_for = None
             player.quit()
+            self.current_row = None
             self.load_playlists()
             self.notify("Reset. Run 'ytm auth login' to start over.", timeout=6)
         else:
             self.refresh_tracks()
 
-    @work(thread=True, group="download")
-    def download_many(self, tracks: list[library.Track]) -> None:
-        """Fetch DOWNLOAD_WORKERS at a time, on request only."""
-        seen: dict[str, int] = {}
-
-        def fetch(track: library.Track) -> None:
-            def on_progress(percent: int) -> None:
-                # the hook fires per chunk; repaint only when the number moves
-                if seen.get(track.video_id) != percent:
-                    seen[track.video_id] = percent
-                    self.progress[track.video_id] = percent
-                    self.call_from_thread(self.update_row, track.video_id)
-
-            try:
-                download.download(track.video_id, track.title, track.artist, on_progress)
-            except Exception as exc:
-                self.call_from_thread(
-                    self.notify, f"{track.title}: {exc}", markup=False, severity="error"
-                )
-            finally:
-                self.progress.pop(track.video_id, None)
-                self.call_from_thread(self.update_row, track.video_id)
-
-        with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
-            for future in as_completed([pool.submit(fetch, t) for t in tracks]):
-                future.result()  # fetch swallows its own errors; this just drains
-        self.call_from_thread(self.refresh_tracks)
-
-    def refresh_tracks(self) -> None:
-        if self.current_row:
-            keep = self.query_one("#tracks", ListView).index
-            self.show_row(self.current_row)
-            listing = self.query_one("#tracks", ListView)
-            if keep is not None and keep < len(self.tracks):
-                listing.index = keep
-
-    # --- sync -----------------------------------------------------------
+    # --- sync ---------------------------------------------------------------------
 
     def action_sync(self) -> None:
         if not auth.is_logged_in():
@@ -592,7 +660,7 @@ class YtmApp(App):
         # set_timer touches the app, so it has to be scheduled from the UI thread
         self.call_from_thread(self.set_timer, 1.5, self.hide_sync_progress)
 
-    # --- search -----------------------------------------------------------
+    # --- search ---------------------------------------------------------------------
 
     def action_start_search(self) -> None:
         box = self.query_one("#search", Input)
@@ -601,9 +669,11 @@ class YtmApp(App):
 
     def action_cancel_search(self) -> None:
         box = self.query_one("#search", Input)
+        if not box.has_class("visible"):
+            return
         box.remove_class("visible")
         box.value = ""
-        self.focus_pane(1)
+        self.action_focus_tracks()
 
     @on(Input.Submitted, "#search")
     def run_search(self, event: Input.Submitted) -> None:
@@ -621,8 +691,10 @@ class YtmApp(App):
                 self.notify, f"Search failed: {exc}", markup=False, severity="error"
             )
             return
+        known = library.tracks_by_id()
         tracks = [
-            library.Track(
+            known.get(hit.video_id)
+            or library.Track(
                 video_id=hit.video_id,
                 title=hit.title,
                 artist=hit.artist,
@@ -633,9 +705,9 @@ class YtmApp(App):
             )
             for hit in results
         ]
-        self.call_from_thread(self.set_tracks, tracks, f"search: {query}")
-        self.call_from_thread(self.focus_pane, 1)
         self.current_row = None
+        self.call_from_thread(self.set_tracks, tracks, f"search: {query}")
+        self.call_from_thread(self.action_focus_tracks)
 
 
 def run() -> None:
