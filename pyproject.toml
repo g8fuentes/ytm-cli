@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ytm-cli"
+version = "0.1.0"
+description = "CLI client for YouTube Music: search, download and play"
+requires-python = ">=3.11"
+dependencies = [
+  "ytmusicapi>=1.8",
+  "yt-dlp",
+  "typer",
+  "rich",
+  "textual",
+  "rich-pixels",
+  "pillow",
+  "requests",
+]
+
+[project.scripts]
+ytm = "ytm.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
