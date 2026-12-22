@@ -185,26 +185,6 @@ def replace_entry(old: str, new: str) -> None:
     _send(["set_property", "pause", False])
 
 
-def log_since(offset: int) -> tuple[int, str]:
-    """What mpv wrote to its log since `offset`; ytdl_hook reports failures there.
-
-    The log starts over whenever mpv does, so a shrunken file reads from 0.
-    """
-    path = config.runtime_dir() / "mpv.log"
-    try:
-        size = path.stat().st_size
-        if size < offset:
-            offset = 0
-        if size == offset:
-            return offset, ""
-        with open(path, "rb") as handle:
-            handle.seek(offset)
-            data = handle.read(size - offset)
-        return size, data.decode(errors="replace")
-    except OSError:
-        return 0, ""
-
-
 def playlist() -> list[dict]:
     """The queue as mpv sees it: filename, title and which entry is current."""
     if not is_running():

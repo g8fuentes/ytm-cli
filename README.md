@@ -174,8 +174,7 @@ through them loads nothing; `enter` opens one and moves the focus to its tracks.
 
 `enter` on a track cuts off whatever is playing and starts that track straight
 away. A downloaded track plays at once; anything else streams — mpv resolves
-the YouTube URL through yt-dlp — and is downloaded in the background at the
-same time, so next time it is local.
+the YouTube URL through yt-dlp. Enter never downloads anything; `d` does.
 
 Streams take a while to start: measured in December 2026, about 9 to 15 seconds
 to first audio. It is the same pre-roll ad window that sets the pace of
@@ -183,13 +182,15 @@ downloads (see below), and there is no legitimate way around it. A stream that
 has not started after 25 seconds gets a warning. Downloaded tracks are unaffected,
 which is the main reason to press `d` on the playlists you play often.
 
-Whichever finishes first wins: if the download completes while the stream is
-still stuck, the file takes its place in the queue and plays.
+If you press `d` on a track whose stream is still stuck, whichever finishes
+first wins: once the download completes, the file takes the stream's place in
+the queue and plays.
 
 Now and then YouTube answers a connection with *"Sign in to confirm you're not
-a bot"*. When that happens — spotted in yt-dlp's error, for downloads and for
-streams alike — ytm retries once with the session from `ytm auth login`, and
-uses it for every stream and download for the rest of the run. The cookie is
+a bot"*. When a stream fails to load like that, or a download gets the error,
+ytm retries once with the session from `ytm auth login` and uses it for every
+stream and download from then on; it remembers for 12 hours, so the next start
+does not have to fail once first. The cookie is
 handed to yt-dlp as `~/.config/ytm-cli/cookies.txt`, readable only by you and
 deleted by `ytm auth logout`. Signed out, the app tells you to log in instead.
 

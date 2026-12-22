@@ -299,8 +299,6 @@ class YtmApp(App):
         self.last_stream: tuple[str, str] | None = None  # (title, url)
         self.last_stream_at = 0.0
         self.retried_streams: set[str] = set()
-        self.mpv_log_offset = 0
-        self.mpv_has_cookies = False
         # one pool for the whole app, so the cap holds however many requests pile up
         self.pool = ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS)
 
@@ -474,8 +472,8 @@ class YtmApp(App):
     @work(thread=True, group="poll")
     def poll_worker(self) -> None:
         try:
-            self.watch_mpv_log()
             snap = player.snapshot()
+            self.watch_stream(snap)
             current = next((e for e in snap.get("playlist", []) if e.get("current")), None)
             video_id = _video_id(current) if current else None
             track = self.known_track(video_id)
@@ -713,6 +711,7 @@ class YtmApp(App):
 
     @work(thread=True, group="playback")
     def jump_to(self, index: int) -> None:
+        self.last_stream = None
         player.set_property("playlist-pos", index)
         player.set_property("pause", False)
 
@@ -722,43 +721,58 @@ class YtmApp(App):
         return track.filepath if download.has_file(track) else player.stream_url(track.video_id)
 
     def play_now(self, track: library.Track) -> None:
-        """Cut the current song off and play this one, fetching it to disk too."""
+        """Cut the current song off and play this one: from disk if it was
+        downloaded, otherwise streamed. Nothing is downloaded here; that is `d`."""
         self.queue_signature = None
         target = self.target_for(track)
         self.send_to_player(target, [])
         if not download.has_file(track):
             self.last_stream = (track.title, target)
             self.last_stream_at = time.monotonic()
-            self.start_downloads([track])
             self.set_timer(STREAM_GRACE, lambda: self.warn_if_stalled(track))
 
     # --- YouTube's "confirm you're not a bot" -------------------------------
 
-    def watch_mpv_log(self) -> None:
-        """Poll thread: spot a stream that yt-dlp could not resolve because
-        YouTube asked for a bot check, and retry it with the session."""
-        self.mpv_log_offset, text = player.log_since(self.mpv_log_offset)
-        if not text or not download.is_bot_check(text):
-            return
-        download.mark_bot_check()
-        if not self.last_stream:
+    def watch_stream(self, snap: dict) -> None:
+        """Poll thread: notice when the stream Enter asked for failed to load.
+
+        mpv says nothing on its own when yt-dlp cannot resolve a URL; the entry
+        just stops being current without ever having played. These days that is
+        almost always YouTube's "Sign in to confirm you're not a bot", which a
+        signed-in session gets past, so the first failure turns the session on
+        for streams and retries once.
+        """
+        if not self.last_stream or not snap.get("running"):
             return
         title, url = self.last_stream
-        if url in self.retried_streams:
-            # already went through the session once and was refused again;
-            # the download (if any) keeps trying with its own backoff
+        entries = snap.get("playlist") or []
+        current = next((e for e in entries if e.get("current")), None)
+        if current is not None and current.get("filename") == url:
+            if (snap.get("position") or 0) > 0:
+                self.last_stream = None  # it plays; nothing left to watch
+            return
+        if time.monotonic() - self.last_stream_at < 1.5:
+            return  # the command may not have reached mpv yet
+        if not any(e.get("filename") == url for e in entries):
+            self.last_stream = None  # removed from the queue meanwhile
+            return
+
+        # still queued, no longer current, never played: loading failed
+        download.mark_bot_check()
+        if url in self.retried_streams or self.stream_cookies_on():
+            self.last_stream = None
             self._from_thread(
                 self.notify,
-                f"YouTube is still refusing {title}. Wait a few minutes, or log in "
+                f"YouTube refused to stream {title}. Wait a few minutes, or log in "
                 "again with a fresh cookie.",
                 markup=False,
                 severity="error",
                 timeout=8,
             )
-            self.last_stream = None
             return
         if self.enable_stream_cookies():
             self.retried_streams.add(url)
+            self.last_stream_at = time.monotonic()
             player.replace_entry(url, url)
             self._from_thread(
                 self.notify,
@@ -766,10 +780,16 @@ class YtmApp(App):
                 markup=False,
                 timeout=4,
             )
+        else:
+            self.last_stream = None
+
+    def stream_cookies_on(self) -> bool:
+        options = player.get_property("ytdl-raw-options") or {}
+        return "cookies" in options
 
     def enable_stream_cookies(self) -> bool:
         """From now on every stream goes through the session. False if there is none."""
-        if self.mpv_has_cookies:
+        if self.stream_cookies_on():
             return True
         jar = auth.cookie_jar()
         if jar is None:
@@ -783,7 +803,6 @@ class YtmApp(App):
             )
             return False
         player.use_cookies(str(jar))
-        self.mpv_has_cookies = True
         return True
 
     def play_download_if_stuck(self, track: library.Track) -> None:
@@ -811,6 +830,8 @@ class YtmApp(App):
     @work(thread=True, group="playback")
     def send_to_player(self, first: str, rest: list[str]) -> None:
         """Talk to mpv off the UI thread; starting it can take a moment."""
+        if download.bot_check_seen() and auth.is_logged_in():
+            self.enable_stream_cookies()  # YouTube asked recently; skip the failed try
         if rest:
             player.load(first)
             for target in rest:
@@ -821,6 +842,8 @@ class YtmApp(App):
 
     def warn_if_stalled(self, track: library.Track) -> None:
         """Say so when a stream is taking far longer than YouTube's usual wait."""
+        if not self.last_stream or self.last_stream[1] != player.stream_url(track.video_id):
+            return  # it started, failed with its own message, or was replaced
         status = player.snapshot()
         if not status.get("running"):
             return
@@ -865,10 +888,12 @@ class YtmApp(App):
             player.play_pause()
 
     def action_next_track(self) -> None:
+        self.last_stream = None  # skipping on purpose is not a failed stream
         if player.is_running():
             player.next_track()
 
     def action_prev_track(self) -> None:
+        self.last_stream = None
         if player.is_running():
             player.prev_track()
 
@@ -885,6 +910,7 @@ class YtmApp(App):
         player.set_volume(max(0, min(130, int(current) + delta)))
 
     def action_clear_queue(self) -> None:
+        self.last_stream = None
         if player.is_running():
             player.clear_queue()
             self.queue_signature = None

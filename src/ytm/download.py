@@ -28,8 +28,10 @@ def _pace() -> None:
 # what yt-dlp says when YouTube wants a signed-in session before serving
 BOT_CHECK_SIGNS = ("not a bot", "sign in to confirm", "--cookies")
 
-# set the first time YouTube asks; from then on this session asks with cookies
+# set the first time YouTube asks; from then on requests go with cookies. Also
+# remembered on disk for a while, so the next run does not fail once first.
 _bot_check_seen = threading.Event()
+BOT_CHECK_MEMORY = 12 * 3600
 
 
 class BotCheck(Exception):
@@ -41,12 +43,28 @@ def is_bot_check(message: str) -> bool:
     return any(sign in text for sign in BOT_CHECK_SIGNS)
 
 
+def _bot_check_marker() -> Path:
+    return config.data_dir() / "bot-check"
+
+
 def bot_check_seen() -> bool:
-    return _bot_check_seen.is_set()
+    if _bot_check_seen.is_set():
+        return True
+    try:
+        if time.time() - _bot_check_marker().stat().st_mtime < BOT_CHECK_MEMORY:
+            _bot_check_seen.set()
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def mark_bot_check() -> None:
     _bot_check_seen.set()
+    try:
+        _bot_check_marker().touch()
+    except OSError:
+        pass
 
 
 def _extract(options: dict, url: str) -> dict:
