@@ -5,7 +5,7 @@ from pathlib import Path
 
 import yt_dlp
 
-from . import config, library
+from . import auth, config, library
 
 AUDIO_FORMAT = "opus"
 
@@ -23,6 +23,35 @@ def _pace() -> None:
         if wait > 0:
             time.sleep(wait)
         _last_start = time.monotonic()
+
+
+# what yt-dlp says when YouTube wants a signed-in session before serving
+BOT_CHECK_SIGNS = ("not a bot", "sign in to confirm", "--cookies")
+
+# set the first time YouTube asks; from then on this session asks with cookies
+_bot_check_seen = threading.Event()
+
+
+class BotCheck(Exception):
+    """YouTube refused to serve the audio without a signed-in session."""
+
+
+def is_bot_check(message: str) -> bool:
+    text = message.lower()
+    return any(sign in text for sign in BOT_CHECK_SIGNS)
+
+
+def bot_check_seen() -> bool:
+    return _bot_check_seen.is_set()
+
+
+def mark_bot_check() -> None:
+    _bot_check_seen.set()
+
+
+def _extract(options: dict, url: str) -> dict:
+    with yt_dlp.YoutubeDL(options) as ydl:
+        return ydl.extract_info(url, download=True)
 
 
 def _backoff(attempt: int) -> float:
@@ -130,8 +159,28 @@ def download(
 
     url = f"https://music.youtube.com/watch?v={video_id}"
     _pace()
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    jar = auth.cookie_jar() if bot_check_seen() else None
+    try:
+        info = _extract({**ydl_opts, "cookiefile": str(jar)} if jar else ydl_opts, url)
+    except yt_dlp.utils.DownloadError as exc:
+        if not is_bot_check(str(exc)):
+            raise
+        mark_bot_check()
+        jar = jar or auth.cookie_jar()
+        if jar is None:
+            raise BotCheck(
+                "YouTube wants to confirm this is not a bot. Run 'ytm auth login' "
+                "and downloads and streams will go through your session."
+            ) from exc
+        try:
+            info = _extract({**ydl_opts, "cookiefile": str(jar)}, url)
+        except yt_dlp.utils.DownloadError as again:
+            if is_bot_check(str(again)):
+                raise BotCheck(
+                    "YouTube is blocking this connection even with your session. "
+                    "Wait a few minutes, or log in again with a fresh cookie."
+                ) from again
+            raise
 
     filepath = out_dir / f"{video_id}.{AUDIO_FORMAT}"
     final_title = title or info.get("title") or video_id

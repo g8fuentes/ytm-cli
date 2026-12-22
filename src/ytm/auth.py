@@ -1,3 +1,8 @@
+import json
+import os
+import time
+from pathlib import Path
+
 from ytmusicapi import YTMusic
 from ytmusicapi.constants import YTM_DOMAIN
 from ytmusicapi.helpers import get_authorization, sapisid_from_cookie
@@ -65,6 +70,38 @@ def is_logged_in() -> bool:
 
 def logout() -> None:
     config.auth_file().unlink(missing_ok=True)
+    cookie_jar_path().unlink(missing_ok=True)
+
+
+def cookie_jar_path() -> Path:
+    return config.config_dir() / "cookies.txt"
+
+
+def cookie_jar() -> Path | None:
+    """The stored login as a Netscape cookies.txt, the format yt-dlp reads.
+
+    Only used once YouTube asks yt-dlp to prove it is not a bot: a signed-in
+    session is what gets past that check. Rewritten from the stored header each
+    time, readable by the owner only. None when not logged in.
+    """
+    try:
+        headers = json.loads(config.auth_file().read_text())
+    except (OSError, ValueError):
+        return None
+    cookie = headers.get("cookie") or headers.get("Cookie")
+    if not cookie:
+        return None
+    expires = str(int(time.time()) + 30 * 86400)
+    lines = ["# Netscape HTTP Cookie File"]
+    for part in cookie.split(";"):
+        name, _, value = part.strip().partition("=")
+        if name:
+            lines.append("\t".join([".youtube.com", "TRUE", "/", "TRUE", expires, name, value]))
+    path = cookie_jar_path()
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return path
 
 
 def client() -> YTMusic:

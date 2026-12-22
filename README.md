@@ -183,6 +183,16 @@ downloads (see below), and there is no legitimate way around it. A stream that
 has not started after 25 seconds gets a warning. Downloaded tracks are unaffected,
 which is the main reason to press `d` on the playlists you play often.
 
+Whichever finishes first wins: if the download completes while the stream is
+still stuck, the file takes its place in the queue and plays.
+
+Now and then YouTube answers a connection with *"Sign in to confirm you're not
+a bot"*. When that happens — spotted in yt-dlp's error, for downloads and for
+streams alike — ytm retries once with the session from `ytm auth login`, and
+uses it for every stream and download for the rest of the run. The cookie is
+handed to yt-dlp as `~/.config/ytm-cli/cookies.txt`, readable only by you and
+deleted by `ytm auth logout`. Signed out, the app tells you to log in instead.
+
 This is why `yt-dlp` is on the wrapper's `PATH`: mpv's `ytdl_hook` shells out to
 the binary, and streaming silently fails without it.
 

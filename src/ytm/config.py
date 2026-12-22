@@ -102,5 +102,5 @@ def reset_everything() -> None:
     """Back to a fresh install: downloads, library, artwork, login, settings."""
     for folder in (music_dir(), art_dir()):
         shutil.rmtree(folder, ignore_errors=True)
-    for item in (db_file(), auth_file(), settings_file()):
+    for item in (db_file(), auth_file(), config_dir() / "cookies.txt", settings_file()):
         item.unlink(missing_ok=True)
