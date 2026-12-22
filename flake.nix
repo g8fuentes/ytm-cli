@@ -47,14 +47,12 @@
                 ps.textual-image
                 ps.pillow
                 ps.requests
-                ps.pyyaml
               ]))
               pkgs.mpv
               pkgs.ffmpeg
               pkgs.yt-dlp
             ];
-            # from a checkout the themes are read straight from the YAML
-            YTM_BASE16_DIR = "${pkgs.base16-schemes}/share/themes";
+            # run from the checkout: PYTHONPATH=src python -m ytm.cli
           };
         }
       );

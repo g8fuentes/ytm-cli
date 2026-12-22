@@ -2,9 +2,59 @@
 
 A keyboard-driven YouTube Music player for the terminal.
 
+## Install
+
+### With Nix
+
+Try it without installing:
+
 ```bash
 nix run github:g8fuentes/ytm-cli
 ```
+
+Or add it as a flake input, which brings mpv, ffmpeg and yt-dlp along:
+
+```nix
+# flake.nix
+inputs.ytm-cli = {
+  url = "github:g8fuentes/ytm-cli";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+
+# then, in a NixOS or home-manager module
+home.packages = [ inputs.ytm-cli.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+# or environment.systemPackages, or overlays = [ inputs.ytm-cli.overlays.default ]
+# and use pkgs.ytm-cli
+```
+
+### With pip
+
+Python 3.11 or newer. mpv and ffmpeg are programs rather than Python packages,
+so they come from your system first:
+
+```bash
+sudo apt install mpv ffmpeg        # Debian, Ubuntu
+sudo dnf install mpv ffmpeg        # Fedora (ffmpeg from RPM Fusion)
+sudo pacman -S mpv ffmpeg          # Arch
+brew install mpv ffmpeg            # macOS
+```
+
+Then the app itself, ideally with [pipx](https://pipx.pypa.io) so it gets an
+environment of its own:
+
+```bash
+pipx install git+https://github.com/g8fuentes/ytm-cli
+# or: pip install git+https://github.com/g8fuentes/ytm-cli
+# or, from a clone: pip install .
+```
+
+yt-dlp is installed along with it, and the app hands its path to mpv, so
+streaming works even when pipx keeps it off your `PATH`. If mpv is missing,
+`ytm` says so and stops; without ffmpeg it starts, warns, and only downloads
+fail. Desktop notifications use `notify-send` (libnotify) on Linux when it is
+installed.
+
+To update: `pipx upgrade ytm-cli` (or `pip install -U` the same URL).
 
 ## How it works
 
@@ -102,9 +152,17 @@ darkest up, `base05` the text, `base0D` (blue) the primary colour and the
 filled seek bar, `base0B` (green) downloaded tracks, `base0A` (yellow) downloads
 in progress, `base09` (orange) the focused border.
 
-The Nix build converts the scheme YAML into one JSON file once, so starting the
-app parses no YAML; from a checkout, `nix develop` points `YTM_BASE16_DIR` at
-the YAML instead.
+The schemes ship inside the package as one JSON file
+(`src/ytm/data/base16.json`, MIT, from tinted-theming), so pip and Nix installs
+get the same 303 and starting the app parses no YAML. To refresh it from a newer
+copy of the schemes:
+
+```bash
+python src/ytm/base16.py path/to/schemes/base16 src/ytm/data/base16.json   # needs pyyaml
+```
+
+`YTM_BASE16_JSON` (a built file) or `YTM_BASE16_DIR` (a folder of YAML) override
+the bundled set.
 
 ### Playlists
 

@@ -3,6 +3,7 @@
 import json
 import os
 from functools import cache
+from importlib import resources
 
 from textual.theme import Theme
 
@@ -14,8 +15,9 @@ PREFIX = "base16-"
 
 @cache
 def schemes() -> list[dict]:
-    """The collection, from the JSON built by Nix, or straight from YAML when
-    running from a checkout (YTM_BASE16_DIR, needs pyyaml)."""
+    """The collection: the JSON shipped inside the package, unless an override
+    points elsewhere -- YTM_BASE16_JSON at another built file, or YTM_BASE16_DIR
+    at a folder of scheme YAML (needs pyyaml)."""
     built = os.environ.get("YTM_BASE16_JSON")
     if built and os.path.exists(built):
         with open(built) as handle:
@@ -28,7 +30,11 @@ def schemes() -> list[dict]:
             return load_dir(folder)
         except ImportError:
             pass
-    return []
+    try:
+        bundled = resources.files("ytm") / "data" / "base16.json"
+        return json.loads(bundled.read_text())
+    except (OSError, ValueError):
+        return []
 
 
 def theme_name(scheme: dict) -> str:

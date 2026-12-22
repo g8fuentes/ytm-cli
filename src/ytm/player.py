@@ -1,9 +1,11 @@
 import contextlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -31,6 +33,20 @@ def is_running() -> bool:
         return False
 
 
+def _ytdl_path() -> str | None:
+    """The yt-dlp executable mpv's ytdl_hook should run to resolve streams.
+
+    Installed with pipx (or into a venv that is not activated), yt-dlp sits next
+    to our own interpreter but not on PATH, and mpv only searches PATH -- so
+    streaming would fail even though yt-dlp is installed. Point mpv at it.
+    """
+    found = shutil.which("yt-dlp")
+    if found:
+        return found
+    beside = Path(sys.executable).parent / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+    return str(beside) if beside.exists() else None
+
+
 def ensure_started() -> None:
     if is_running():
         return
@@ -43,21 +59,30 @@ def ensure_started() -> None:
     global _process
     log_path = config.runtime_dir() / "mpv.log"
     log = open(log_path, "wb")
+    command = [
+        "mpv",
+        "--no-video",
+        "--idle=yes",
+        "--force-window=no",
+        f"--input-ipc-server={sock}",
+    ]
+    ytdl = _ytdl_path()
+    if ytdl:
+        command.append(f"--script-opts=ytdl_hook-ytdl_path={ytdl}")
     try:
         _process = proc = subprocess.Popen(
-            [
-                "mpv",
-                "--no-video",
-                "--idle=yes",
-                "--force-window=no",
-                f"--input-ipc-server={sock}",
-            ],
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=log,
             # deliberately NOT start_new_session: staying in our session means a
             # terminal hangup reaches mpv too, so no music outlives the app
         )
+    except FileNotFoundError as exc:
+        raise PlayerError(
+            "mpv is not installed. Install it with your package manager "
+            "(apt/dnf/pacman install mpv, brew install mpv)."
+        ) from exc
     finally:
         log.close()
     config.mpv_pid_file().write_text(str(proc.pid))

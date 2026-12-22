@@ -1,25 +1,50 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ytm-cli"
 version = "0.1.0"
-description = "CLI client for YouTube Music: search, download and play"
+description = "Keyboard-driven YouTube Music player for the terminal"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = [
-  "ytmusicapi>=1.8",
-  "yt-dlp",
-  "typer",
-  "rich",
-  "textual",
-  "textual-image",
-  "pillow",
-  "requests",
+keywords = ["youtube-music", "music", "player", "tui", "terminal", "mpv"]
+classifiers = [
+  "Environment :: Console :: Curses",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Sound/Audio :: Players",
 ]
+# mpv and ffmpeg are programs, not Python packages: install them separately
+# (the Nix flake bundles them). yt-dlp brings its own executable, which mpv
+# uses to stream.
+dependencies = [
+  "ytmusicapi>=1.10",
+  "yt-dlp>=2025.1.1",
+  "typer>=0.12",
+  "rich>=13",
+  "textual>=8.0",
+  "textual-image>=0.8",
+  "pillow>=10",
+  "requests>=2.31",
+]
+
+[project.optional-dependencies]
+# only to read themes from scheme YAML (YTM_BASE16_DIR) instead of the bundled JSON
+yaml = ["pyyaml"]
+
+[project.urls]
+Homepage = "https://github.com/g8fuentes/ytm-cli"
+Issues = "https://github.com/g8fuentes/ytm-cli/issues"
 
 [project.scripts]
 ytm = "ytm.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+ytm = ["data/*.json"]

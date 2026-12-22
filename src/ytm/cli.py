@@ -1,3 +1,4 @@
+import shutil
 import sys
 from pathlib import Path
 
@@ -22,6 +23,19 @@ def main(ctx: typer.Context) -> None:
     """Open the player. Everything is a keystroke once it is running."""
     if ctx.invoked_subcommand is not None:
         return
+    # the Nix package puts these on PATH itself; a pip install cannot, so say
+    # what is missing up front instead of failing on the first song
+    if not shutil.which("mpv"):
+        console.print(
+            "[red]ytm needs mpv to play music, and it is not on your PATH.[/]\n"
+            "Install it: apt install mpv · dnf install mpv · pacman -S mpv · brew install mpv"
+        )
+        raise typer.Exit(1)
+    if not shutil.which("ffmpeg"):
+        console.print(
+            "[yellow]ffmpeg is not on your PATH:[/] streaming works, but downloads "
+            "need it to convert the audio. Install it the same way as mpv."
+        )
     from . import tui
 
     tui.run()
