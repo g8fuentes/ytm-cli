@@ -31,29 +31,35 @@ ytm auth logout                     # forget the credentials
 ## The player
 
 ```
- Playlists   Queue (12)
+ Playlists   Queue (12)   Lyrics                                    ? keys
 ┌ playlists ───────┐┌ Car Music (119) ─────────────────────────────────┐
 │ All downloads    ││ ● Blue in Green — Miles Davis                    │
 │ Car Music        ││ ↓ So What [25%] — Miles Davis                    │
 │ Liked Music      ││ ○ Blue Train — John Coltrane                     │
 └──────────────────┘└──────────────────────────────────────────────────┘
  ┌────────┐
- │        │  ▶  Miles Davis — Blue in Green                 1:12 / 5:37
- │ cover  │     track 3 of 12   ·   volume 60
- │        │
- │        │  ████████████████████████████████████████████████████████████
- └────────┘  ████████████████████████████████████████████████████████████
+ │        │  ▶  Miles Davis — Blue in Green
+ │ cover  │  ████████████████████████████████████████████████████████
+ │        │  1:12 / 5:37  -4:25  ·  playing  ·  track 3 of 12  ·  volume 60%
+ └────────┘  album Kind of Blue  ·  on disk · opus · 144 kbps · 48 kHz
 ```
 
-Nothing sits along the top: press **`?`** for a floating list of every key, and
-**`esc`** to close it.
-
-**Playlists** and **Queue** are two tabs; `tab` switches between them. The list
-that has the focus gets a coloured border, the others a grey one.
+**Playlists**, **Queue** and **Lyrics** are tabs; `tab` cycles through them, or
+click one. The list that has the focus gets a coloured border, the others a grey
+one. At the right end of the tab row, **`? keys`** is a reminder: `?` (or a
+click on it) opens a floating list of every key, and `esc` closes it.
 
 The player takes the bottom fifth of the screen: the album cover, `Artist —
-Title`, and a thick seek bar. It is redrawn twice a second from mpv itself, so it
-stays right no matter what changed the state.
+Title`, the seek bar, and below it everything else about the song — elapsed and
+remaining time, state, queue position, volume, album, and whether it plays from
+disk or streams, with codec, bitrate and sample rate. **Click anywhere on the
+seek bar to jump there, or drag along it**; the song only moves when you let go.
+It is all redrawn twice a second from mpv itself, so it stays right no matter
+what changed the state.
+
+Each time the song changes, a desktop notification shows the title, artist,
+album and cover (`notify-send` on Linux, so dunst, mako, GNOME and the like;
+`osascript` on macOS). Each one replaces the last instead of stacking up.
 
 The cover is drawn with the terminal's own image protocol (kitty graphics, or
 sixel) at full resolution, and only falls back to coloured half-blocks on a
@@ -63,7 +69,7 @@ bars to the square cover, and is cached under `$XDG_DATA_HOME/ytm-cli/art/`.
 | key | does |
 | --- | --- |
 | `?` | show every key; `esc` closes it |
-| `tab` | switch between the Playlists and Queue tabs |
+| `tab` | cycle the Playlists, Queue and Lyrics tabs |
 | `←` `→` | move between playlists and tracks |
 | `↑` `↓` | move within a list |
 | `enter` | **playlist:** open it. **track:** play it now. **queue:** jump to it |
@@ -74,6 +80,7 @@ bars to the square cover, and is cached under `$XDG_DATA_HOME/ytm-cli/art/`.
 | `c` | clear the queue |
 | `space` | play/pause |
 | `n` / `b` | next / previous track |
+| click | on the seek bar: jump there; drag to scrub |
 | `+` / `-` | volume |
 | `l` | play Liked Music |
 | `s` | sync playlists from your account |
@@ -109,8 +116,14 @@ through them loads nothing; `enter` opens one and moves the focus to its tracks.
 
 `enter` on a track cuts off whatever is playing and starts that track straight
 away. A downloaded track plays at once; anything else streams — mpv resolves
-the YouTube URL through yt-dlp, about two seconds to first audio — and is
-downloaded in the background at the same time, so next time it is local.
+the YouTube URL through yt-dlp — and is downloaded in the background at the
+same time, so next time it is local.
+
+Streams take a while to start: measured in December 2026, about 9 to 15 seconds
+to first audio. It is the same pre-roll ad window that sets the pace of
+downloads (see below), and there is no legitimate way around it. A stream that
+has not started after 25 seconds gets a warning. Downloaded tracks are unaffected,
+which is the main reason to press `d` on the playlists you play often.
 
 This is why `yt-dlp` is on the wrapper's `PATH`: mpv's `ytdl_hook` shells out to
 the binary, and streaming silently fails without it.
@@ -118,6 +131,20 @@ the binary, and streaming silently fails without it.
 mpv's own `insert-next-play` is not used for this, because like `append-play` it
 only starts playback when nothing is playing; the player inserts the track next
 and then forces `playlist-next`.
+
+### Lyrics
+
+The Lyrics tab shows the words of the song that is playing, from the same
+licensed sources YouTube Music uses (LyricFind, Musixmatch). When they come with
+timings, the line being sung lights up and stays centred, and **clicking a line
+jumps the song to it**. Untimed lyrics are shown as plain text, marked "not
+synced".
+
+Lyrics are fetched signed out on purpose: timed lyrics come through YouTube's
+mobile client, which answers the browser-cookie login with HTTP 400. They need
+no account anyway. Each song is looked up once and cached under
+`$XDG_DATA_HOME/ytm-cli/lyrics/`, including "this song has none"; a failed lookup
+is retried after 30 seconds rather than on every refresh.
 
 ### Downloading
 
@@ -172,6 +199,12 @@ along the bottom going from 0 to 100% and naming the playlist it is on. Nothing
 syncs automatically at startup.
 
 Sync imports metadata only; audio arrives by playing or by `d`.
+
+The login cookie expires after weeks to months. When a sync fails, the player
+checks the account, and if the session is the problem it says so and asks for
+`ytm auth login` with a fresh cookie, rather than showing the raw error. A
+cookie copied from a private window, closed without signing out, tends to last
+longest, since no browser keeps rotating it.
 
 ## Account
 

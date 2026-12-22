@@ -11,21 +11,23 @@ Performance notes, since the library runs to thousands of tracks:
 - library reads come from an in-memory cache dropped on every write.
 """
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.widgets import (
+    ContentSwitcher,
     Input,
     OptionList,
     ProgressBar,
     Static,
-    TabbedContent,
-    TabPane,
+    Tab,
+    Tabs,
 )
 
 # textual-image probes the terminal for kitty/sixel support at import time,
@@ -42,17 +44,20 @@ try:
 except Exception:
     CoverImage = None
 
-from . import art, auth, download, library, player, search, sync, themes
+from . import art, auth, download, library, lyrics, notify, player, search, sync, themes
 from .help_screen import HelpScreen
+from .lyrics_view import LyricsView
 from .settings_screen import SettingsScreen
 from .theme_screen import ThemeScreen
 
 POLL_SECONDS = 0.5
 LIBRARY_ROW = "All downloads"
 DOWNLOAD_WORKERS = 8
-# how long to let a stream resolve before assuming it will not start
-STREAM_GRACE = 8.0
-BAR_ROWS = 2
+# how long to let a stream resolve before assuming it will not start. YouTube's
+# pre-roll ad window alone makes 10-15s to first audio normal, so anything
+# shorter warns about streams that are about to start fine
+STREAM_GRACE = 25.0
+LYRICS_RETRY_SECONDS = 30
 
 PLAYING, PAUSED, IDLE = "▶", "‖", "·"
 LOCAL, REMOTE, GETTING = "●", "○", "↓"
@@ -77,57 +82,139 @@ def _video_id(entry: dict) -> str | None:
     return Path(name).stem or None
 
 
-class NowPlaying(Static):
-    """Title, counters and a thick seek bar; redrawn from each mpv snapshot."""
+class KeyHint(Static):
+    """The "? keys" hint beside the tabs; clicking it opens the help too."""
 
-    def render_status(self, status: dict, heading: str | None = None) -> None:
-        width = max(self.size.width - 1, 20)
+    def on_click(self) -> None:
+        self.app.action_help()
+
+
+def _is_playing(status: dict) -> bool:
+    position_in_queue = status.get("playlist_pos")
+    return bool(
+        status.get("running")
+        and status.get("playlist_count")
+        and position_in_queue is not None
+        and position_in_queue >= 0
+    )
+
+
+class SeekBar(Static):
+    """One solid row; click anywhere on it, or drag along it, to seek there."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.fraction: float | None = None
+        self.dragging: float | None = None
+
+    def draw(self, fraction: float | None) -> None:
+        if self.dragging is not None:
+            return  # the pointer owns the bar until it lets go
+        self.fraction = fraction
+        self._paint(fraction)
+
+    def _paint(self, fraction: float | None) -> None:
+        width = max(self.size.width, 10)
         c = self.app.palette()
-        position_in_queue = status.get("playlist_pos")
-        nothing_current = position_in_queue is None or position_in_queue < 0
+        if fraction is None:
+            self.update(Content.assemble(("█" * width, c["track"])))
+            return
+        filled = int(width * max(0.0, min(fraction, 1.0)))
+        self.update(
+            Content.assemble(("█" * filled, c["fill"]), ("█" * (width - filled), c["track"]))
+        )
 
-        if not status.get("running") or not status.get("playlist_count") or nothing_current:
-            self.update(
-                Content.assemble(
-                    "\n",
-                    (f"{IDLE}  Nothing playing", "dim"),
-                    "\n",
-                    ("press ? for keys", "dim"),
-                    "\n\n",
-                    *[("█" * width + "\n", c["track"]) for _ in range(BAR_ROWS)],
-                )
-            )
+    def _at(self, x: int) -> float:
+        return max(0.0, min(x / max(self.size.width, 1), 1.0))
+
+    def on_mouse_down(self, event) -> None:
+        if self.fraction is None:
+            return  # nothing playing, nothing to seek
+        self.capture_mouse()
+        self.dragging = self._at(event.x)
+        self._paint(self.dragging)
+
+    def on_mouse_move(self, event) -> None:
+        if self.dragging is not None:
+            self.dragging = self._at(event.x)
+            self._paint(self.dragging)
+
+    def on_mouse_up(self, event) -> None:
+        if self.dragging is None:
+            return
+        target = self._at(event.x)
+        self.release_mouse()
+        self.dragging = None
+        self.fraction = target
+        self._paint(target)
+        self.app.seek_to(target)
+
+
+class NowPlaying(Vertical):
+    """Title, then the seek bar, then everything else about the song."""
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="nowtitle")
+        yield SeekBar(id="seekbar")
+        yield Static(id="nowdetails")
+
+    def render_status(
+        self, status: dict, heading: str | None = None, track: "library.Track | None" = None
+    ) -> None:
+        title = self.query_one("#nowtitle", Static)
+        bar = self.query_one("#seekbar", SeekBar)
+        details = self.query_one("#nowdetails", Static)
+        c = self.app.palette()
+
+        if not _is_playing(status):
+            title.update(Content.assemble("\n", (f"{IDLE}  Nothing playing", "dim")))
+            bar.draw(None)
+            details.update("")
             return
 
         paused = bool(status.get("paused"))
-        position, duration = status.get("position"), status.get("duration")
-        times = f"{_clock(position)} / {_clock(duration)}"
-        index = (status.get("playlist_pos") or 0) + 1
-        count = status.get("playlist_count") or 0
-        volume = int(status.get("volume") or 0)
-
-        icon = PAUSED if paused else PLAYING
-        title = _fit(heading or status.get("title") or "?", width - len(times) - 5)
-        gap = max(width - len(icon) - 2 - len(title) - len(times), 1)
-
-        # a solid rectangle rather than a hairline: filled part in colour, the
-        # rest as a dark block of the same size
-        filled = int(width * min(position or 0, duration or 1) / (duration or 1))
-        row = [("█" * filled, c["fill"]), ("█" * (width - filled) + "\n", c["track"])]
-
-        self.update(
+        width = max(title.size.width, 20)
+        title.update(
             Content.assemble(
                 "\n",
-                (f"{icon}  ", f"bold {c['warn'] if paused else c['ok']}"),
-                (title, "bold"),
-                " " * gap,
-                (times, "bold"),
-                "\n",
-                (f"   track {index} of {count}   ·   volume {volume}", "dim"),
-                "\n\n",
-                *(row * BAR_ROWS),
+                (f"{PAUSED if paused else PLAYING}  ", f"bold {c['warn'] if paused else c['ok']}"),
+                (_fit(heading or status.get("title") or "?", width - 4), "bold"),
             )
         )
+
+        position, duration = status.get("position"), status.get("duration")
+        bar.draw((position or 0) / duration if duration else 0.0)
+
+        index = (status.get("playlist_pos") or 0) + 1
+        count = status.get("playlist_count") or 0
+        remaining = max((duration or 0) - (position or 0), 0)
+        line_one = [
+            (f"{_clock(position)} / {_clock(duration)}", "bold"),
+            (f"  -{_clock(remaining)}", "dim"),
+            ("   ·   ", "dim"),
+            ("paused" if paused else "playing", c["warn"] if paused else c["ok"]),
+            ("   ·   ", "dim"),
+            f"track {index} of {count}",
+            ("   ·   ", "dim"),
+            f"volume {int(status.get('volume') or 0)}%",
+        ]
+
+        album = (track.album if track else None) or status.get("album")
+        current = next((e for e in status.get("playlist", []) if e.get("current")), {})
+        streaming = "://" in current.get("filename", "")
+        source = ["streaming" if streaming else "on disk"]
+        if status.get("codec"):
+            source.append(str(status["codec"]))
+        if status.get("bitrate"):
+            source.append(f"{int(status['bitrate']) // 1000} kbps")
+        if status.get("samplerate"):
+            source.append(f"{int(status['samplerate']) / 1000:g} kHz")
+        line_two = []
+        if album:
+            line_two += [("album ", "dim"), album, ("   ·   ", "dim")]
+        line_two.append((" · ".join(source), "dim"))
+
+        details.update(Content.assemble(*line_one, "\n", *line_two))
 
 
 class YtmApp(App):
@@ -137,8 +224,11 @@ class YtmApp(App):
     ENABLE_COMMAND_PALETTE = False
 
     CSS = """
-    #tabs { height: 1fr; }
-    TabPane { padding: 0; }
+    #topbar { height: 2; }
+    #tabbar { width: 1fr; }
+    #keyhint { width: auto; height: 2; padding: 0 2; content-align: right middle; color: $text-muted; }
+    #keyhint:hover { color: $accent; }
+    #switcher { height: 1fr; }
     #library { height: 1fr; }
     OptionList { height: 1fr; border: round $panel-lighten-2; background: $surface; }
     OptionList:focus { border: round $accent; }
@@ -148,6 +238,9 @@ class YtmApp(App):
     #now { dock: bottom; height: 22%; min-height: 9; padding: 0 1; background: $surface; }
     #art { width: auto; min-width: 18; height: 100%; margin: 0 2 0 0; }
     #nowtext { width: 1fr; height: 100%; }
+    #nowtitle { height: 3; }
+    #seekbar { height: 1; margin: 0 0 1 0; }
+    #nowdetails { height: auto; }
     #sync { dock: bottom; height: 1; display: none; padding: 0 1; }
     #sync.visible { display: block; }
     #synclabel { width: 32; color: $text-muted; }
@@ -192,20 +285,36 @@ class YtmApp(App):
         self.art_for: str | None = None
         self.polling = False
         self.refresh_pending = False
-        self.last_snapshot: tuple = ({"running": False}, None)
+        self.last_snapshot: tuple = ({"running": False}, None, None)
+        self.announced_for: str | None = None
+        self.lyrics_for: str | None = None
+        self.lyrics_retry_at: dict[str, float] = {}
+        # (position in seconds, when it was read, stopped?) from the last poll
+        self.song_clock: tuple = (0.0, time.monotonic(), True)
+        # search results are not in the library, but still need titles
+        self.search_tracks: dict[str, library.Track] = {}
         self._palette: dict = {}
         self._palette_for: str | None = None
         # one pool for the whole app, so the cap holds however many requests pile up
         self.pool = ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS)
 
     def compose(self) -> ComposeResult:
-        with TabbedContent(id="tabs", initial="tab-library"):
-            with TabPane("Playlists", id="tab-library"):
-                with Horizontal(id="library"):
-                    yield OptionList(id="playlists")
-                    yield OptionList(id="tracks")
-            with TabPane("Queue", id="tab-queue"):
-                yield OptionList(id="queue")
+        # Tabs + ContentSwitcher rather than TabbedContent, which has no room for
+        # anything else on the tab row; the "? keys" hint sits at its right end
+        with Horizontal(id="topbar"):
+            yield Tabs(
+                Tab("Playlists", id="tab-library"),
+                Tab("Queue", id="tab-queue"),
+                Tab("Lyrics", id="tab-lyrics"),
+                id="tabbar",
+            )
+            yield KeyHint(Content.assemble(("?", "bold"), " keys"), id="keyhint")
+        with ContentSwitcher(initial="library", id="switcher"):
+            with Horizontal(id="library"):
+                yield OptionList(id="playlists")
+                yield OptionList(id="tracks")
+            yield OptionList(id="queue")
+            yield LyricsView(id="lyrics")
         yield Input(placeholder="Search YouTube Music...", id="search")
         with Horizontal(id="sync"):
             yield Static(id="synclabel")
@@ -225,6 +334,8 @@ class YtmApp(App):
         self.query_one("#queue", OptionList).border_title = Content("queue")
         self.load_playlists()
         self.set_interval(POLL_SECONDS, self.poll_player)
+        self.set_interval(0.1, self.follow_lyrics)
+        self.query_one("#lyrics", LyricsView).show_message("Nothing playing.")
         self.query_one("#playlists", OptionList).focus()
         if not auth.is_logged_in():
             self.notify("Not logged in. Run 'ytm auth login', then press s.", timeout=6)
@@ -258,9 +369,9 @@ class YtmApp(App):
         self._palette_for = None
         self.queue_signature = None
         self.refresh_tracks()
-        snap, heading = self.last_snapshot
+        snap, heading, track = self.last_snapshot
         if self.query(NowPlaying):
-            self.query_one(NowPlaying).render_status(snap, heading)
+            self.query_one(NowPlaying).render_status(snap, heading, track)
             self.refresh_queue(snap.get("playlist", []))
 
     def action_themes(self) -> None:
@@ -349,33 +460,79 @@ class YtmApp(App):
             self.polling = True
             self.poll_worker()
 
+    def known_track(self, video_id: str | None) -> library.Track | None:
+        if not video_id:
+            return None
+        return library.tracks_by_id().get(video_id) or self.search_tracks.get(video_id)
+
     @work(thread=True, group="poll")
     def poll_worker(self) -> None:
         try:
             snap = player.snapshot()
             current = next((e for e in snap.get("playlist", []) if e.get("current")), None)
             video_id = _video_id(current) if current else None
+            track = self.known_track(video_id)
             heading = None
-            if video_id:
-                track = library.tracks_by_id().get(video_id)
-                if track:
-                    heading = f"{track.artist} — {track.title}" if track.artist else track.title
-            self.call_from_thread(self.apply_snapshot, snap, video_id, heading)
+            if track:
+                heading = f"{track.artist} — {track.title}" if track.artist else track.title
+            self.call_from_thread(self.apply_snapshot, snap, video_id, heading, track)
         except Exception:
             pass  # the app may be shutting down underneath us
         finally:
             self.polling = False
 
-    def apply_snapshot(self, snap: dict, video_id: str | None, heading: str | None) -> None:
+    def apply_snapshot(
+        self,
+        snap: dict,
+        video_id: str | None,
+        heading: str | None,
+        track: library.Track | None = None,
+    ) -> None:
         found = self.query(NowPlaying)
         if not found:
             return
-        self.last_snapshot = (snap, heading)
-        found.first().render_status(snap, heading)
+        self.last_snapshot = (snap, heading, track)
+        found.first().render_status(snap, heading, track)
         self.refresh_queue(snap.get("playlist", []))
         if video_id != self.art_for:
             self.art_for = video_id
             self.show_art(video_id)
+        # the lyrics clock: remember where mpv said it was and when, so the
+        # karaoke view can step between polls without asking mpv again
+        self.song_clock = (
+            (snap.get("position") or 0.0),
+            time.monotonic(),
+            bool(snap.get("paused")) or not _is_playing(snap),
+        )
+        retry_ok = time.monotonic() >= self.lyrics_retry_at.get(video_id, 0.0)
+        if video_id != self.lyrics_for and retry_ok:
+            self.lyrics_for = video_id
+            self.load_lyrics(video_id)
+        if video_id and video_id != self.announced_for and _is_playing(snap):
+            self.maybe_announce(video_id, snap, track)
+
+    def maybe_announce(self, video_id: str, snap: dict, track: library.Track | None) -> None:
+        """System notification for a new song, once there is a real title.
+
+        Right after a stream is queued mpv may still report its URL as the
+        title; then wait for a later poll rather than announce a URL.
+        """
+        if track:
+            title = track.title
+            body = " — ".join(x for x in (track.artist, track.album) if x)
+        else:
+            title = snap.get("title") or ""
+            if not title or "://" in title or "watch?v=" in title:
+                return
+            body = snap.get("album") or ""
+        self.announced_for = video_id
+        self.announce(video_id, title, body)
+
+    @work(thread=True, group="announce")
+    def announce(self, video_id: str, title: str, body: str) -> None:
+        # the cover doubles as the notification icon, so fetch it first
+        cover = art.fetch(video_id)
+        notify.song(title, body or "ytm", str(cover) if cover else None)
 
     def refresh_queue(self, entries: list[dict]) -> None:
         signature = tuple((e.get("id"), bool(e.get("current"))) for e in entries)
@@ -403,9 +560,7 @@ class YtmApp(App):
         listing = self.query_one("#queue", OptionList)
         listing.set_options(options)
         listing.border_title = Content(f"queue ({len(entries)})")
-        self.query_one(TabbedContent).get_tab("tab-queue").label = Content(
-            f"Queue ({len(entries)})"
-        )
+        self.query_one("#tab-queue", Tab).label = f"Queue ({len(entries)})"
 
     def show_art(self, video_id: str | None) -> None:
         if CoverImage is None:
@@ -432,16 +587,94 @@ class YtmApp(App):
     # --- navigation -------------------------------------------------------
 
     def action_switch_tab(self) -> None:
-        tabs = self.query_one(TabbedContent)
-        if tabs.active == "tab-library":
-            tabs.active = "tab-queue"
+        tabs = self.query_one("#tabbar", Tabs)
+        order = ["tab-library", "tab-queue", "tab-lyrics"]
+        current = order.index(tabs.active) if tabs.active in order else 0
+        tabs.active = order[(current + 1) % len(order)]
+
+    @on(Tabs.TabActivated, "#tabbar")
+    def tab_changed(self, event: Tabs.TabActivated) -> None:
+        """Keyboard or mouse, switching a tab shows its pane and focuses its list."""
+        if event.tab.id == "tab-queue":
+            self.query_one("#switcher", ContentSwitcher).current = "queue"
             self.query_one("#queue", OptionList).focus()
+        elif event.tab.id == "tab-lyrics":
+            self.query_one("#switcher", ContentSwitcher).current = "lyrics"
+            view = self.query_one("#lyrics", LyricsView)
+            view.focus()
+            view.current = None  # re-centre on the current line when shown
+            self.follow_lyrics()
         else:
-            tabs.active = "tab-library"
+            self.query_one("#switcher", ContentSwitcher).current = "library"
             self.query_one("#tracks", OptionList).focus()
 
     def show_library_tab(self) -> None:
-        self.query_one(TabbedContent).active = "tab-library"
+        self.query_one("#tabbar", Tabs).active = "tab-library"
+        self.query_one("#switcher", ContentSwitcher).current = "library"
+
+    def seek_to(self, fraction: float) -> None:
+        if player.is_running():
+            self.send_seek(fraction)
+
+    @work(thread=True, group="playback")
+    def send_seek(self, fraction: float) -> None:
+        player.seek_fraction(fraction)
+
+    # --- lyrics -----------------------------------------------------------------
+
+    def seek_seconds(self, seconds: float) -> None:
+        """Clicking a lyric line jumps the song there."""
+        if player.is_running():
+            self.song_clock = (seconds, time.monotonic(), self.song_clock[2])
+            self.send_seek_seconds(seconds)
+            self.follow_lyrics()
+
+    @work(thread=True, group="playback")
+    def send_seek_seconds(self, seconds: float) -> None:
+        player.seek_seconds(seconds)
+
+    def load_lyrics(self, video_id: str | None) -> None:
+        view = self.query_one("#lyrics", LyricsView)
+        if not video_id:
+            view.show_message("Nothing playing.")
+            return
+        view.show_message("Looking for lyrics…", video_id)
+        self.fetch_lyrics(video_id)
+
+    @work(thread=True, group="lyrics")
+    def fetch_lyrics(self, video_id: str) -> None:
+        try:
+            found = lyrics.fetch(video_id)
+        except Exception:
+            found = None
+        self._from_thread(self._lyrics_ready, video_id, found)
+
+    def _lyrics_ready(self, video_id: str, found: dict | None) -> None:
+        if self.lyrics_for != video_id:
+            return  # the song moved on while this was loading
+        view = self.query_one("#lyrics", LyricsView)
+        if found is None:
+            # retrying on every poll would ask YouTube twice a second, the kind
+            # of burst that gets a client throttled; wait before the next try
+            self.lyrics_retry_at[video_id] = time.monotonic() + LYRICS_RETRY_SECONDS
+            view.show_message(
+                f"Could not load lyrics right now; trying again in {LYRICS_RETRY_SECONDS}s.",
+                video_id,
+            )
+            self.lyrics_for = None
+            return
+        view.show(video_id, found)
+        self.follow_lyrics()
+
+    def follow_lyrics(self) -> None:
+        """Ten times a second while the Lyrics tab is open: estimate where the
+        song is from the last poll and move the highlight."""
+        if self.query_one("#switcher", ContentSwitcher).current != "lyrics":
+            return
+        position, at, stopped = self.song_clock
+        if not stopped:
+            position += time.monotonic() - at
+        self.query_one("#lyrics", LyricsView).follow(position * 1000)
 
     def action_focus_playlists(self) -> None:
         self.show_library_tab()
@@ -694,8 +927,15 @@ class YtmApp(App):
             summary = sync.sync_all(on_progress=progress)
         except Exception as exc:
             self.call_from_thread(self.hide_sync_progress)
+            # an expired cookie shows up as anything from a 401 to a parse error
+            # on the signed-out page, so ask the account directly instead
+            try:
+                auth.verify()
+                message = f"Sync failed: {exc}"
+            except auth.AuthError:
+                message = "Your session has expired. Run 'ytm auth login' with a fresh cookie."
             self.call_from_thread(
-                self.notify, f"Sync failed: {exc}", markup=False, severity="error"
+                self.notify, message, markup=False, severity="error", timeout=10
             )
             return
         self.call_from_thread(self.show_sync_progress, 100, "done")
@@ -752,6 +992,7 @@ class YtmApp(App):
             )
             for hit in results
         ]
+        self.search_tracks.update({t.video_id: t for t in tracks})
         self.current_row = None
         self.call_from_thread(self.set_tracks, tracks, f"search: {query}")
         self.call_from_thread(self.action_focus_tracks)

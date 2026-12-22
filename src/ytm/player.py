@@ -260,6 +260,10 @@ SNAPSHOT = (
     "playlist-pos",
     "playlist-count",
     "playlist",
+    "audio-codec-name",
+    "audio-bitrate",
+    "audio-params/samplerate",
+    "metadata/by-key/album",
 )
 
 
@@ -309,7 +313,22 @@ def snapshot() -> dict:
         "playlist_pos": values.get("playlist-pos"),
         "playlist_count": values.get("playlist-count"),
         "playlist": values.get("playlist") or [],
+        "codec": values.get("audio-codec-name"),
+        "bitrate": values.get("audio-bitrate"),
+        "samplerate": values.get("audio-params/samplerate"),
+        "album": values.get("metadata/by-key/album"),
     }
+
+
+def seek_seconds(seconds: float) -> None:
+    """Jump to an absolute time in the current song."""
+    _send(["seek", max(0.0, seconds), "absolute", "exact"])
+
+
+def seek_fraction(fraction: float) -> None:
+    """Jump to a point in the current song, 0.0 the start and 1.0 the end."""
+    percent = max(0.0, min(fraction, 0.999)) * 100
+    _send(["seek", percent, "absolute-percent", "exact"])
 
 
 def status() -> dict:

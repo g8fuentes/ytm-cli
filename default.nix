@@ -6,6 +6,8 @@
   ffmpeg,
   yt-dlp,
   base16-schemes,
+  libnotify,
+  stdenv,
 }:
 
 let
@@ -48,7 +50,9 @@ python3.pkgs.buildPythonApplication {
   # YouTube -- without it on PATH, streaming fails.
   postFixup = ''
     wrapProgram $out/bin/ytm \
-      --prefix PATH : ${lib.makeBinPath [ mpv ffmpeg yt-dlp ]} \
+      --prefix PATH : ${
+        lib.makeBinPath ([ mpv ffmpeg yt-dlp ] ++ lib.optional stdenv.isLinux libnotify)
+      } \
       --set-default YTM_BASE16_JSON $out/share/ytm-cli/base16.json
   '';
 

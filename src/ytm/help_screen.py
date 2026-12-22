@@ -8,7 +8,7 @@ from textual.widgets import Static
 
 KEYS = [
     ("Navigation", None),
-    ("tab", "switch between the Playlists and Queue tabs"),
+    ("tab", "cycle the Playlists, Queue and Lyrics tabs"),
     ("← →", "move between playlists and tracks"),
     ("↑ ↓", "move within a list"),
     ("enter", "playlist: open it · track: play now · queue: jump to it"),
@@ -16,6 +16,7 @@ KEYS = [
     ("ctrl+p", "play the open playlist from end to end"),
     ("space", "play / pause"),
     ("n  b", "next / previous track"),
+    ("click", "the seek bar jumps there; drag along it to scrub"),
     ("+  -", "volume"),
     ("l", "play Liked Music"),
     ("a", "add the selected track to the queue"),
