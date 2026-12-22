@@ -598,8 +598,8 @@ class YtmApp(App):
         if CoverImage is None:
             return
         cover = self.query_one("#art", CoverImage)
-        path = art.cached_path(video_id) if video_id else None
-        if path and path.exists():
+        path = art.cached(video_id) if video_id else None
+        if path:
             cover.image = str(path)
         else:
             cover.image = None

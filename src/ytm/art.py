@@ -5,6 +5,8 @@ protocol (kitty graphics, or sixel) at full resolution and only falls back to
 coloured half-blocks when the terminal has neither.
 """
 
+import os
+import tempfile
 from io import BytesIO
 from pathlib import Path
 
@@ -22,6 +24,38 @@ SIZE = 512
 
 def cached_path(video_id: str) -> Path:
     return config.art_dir() / f"{video_id}.cover.png"
+
+
+def cached(video_id: str) -> Path | None:
+    """The cover already on disk, or None when it is missing or damaged.
+
+    A damaged file would crash the interface when drawn, so decode it here;
+    fetch() then replaces it with a fresh download."""
+    path = cached_path(video_id)
+    if not path.exists():
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            image.load()
+    except Exception:  # Pillow raises SyntaxError, among others, on a broken PNG
+        return None
+    return path
+
+
+def _save(image, path: Path) -> None:
+    """Write to a temporary file and rename it into place: the notification and
+    the player fetch the same cover at once, and neither may see half a file."""
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=".cover-", suffix=".tmp")
+    temporary = Path(name)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            image.save(out, "PNG")
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _square_cover(raw: bytes):
@@ -42,9 +76,9 @@ def _square_cover(raw: bytes):
 
 def fetch(video_id: str) -> Path | None:
     """The cover on disk, downloading it the first time."""
-    path = cached_path(video_id)
-    if path.exists() and path.stat().st_size:
+    if path := cached(video_id):
         return path
+    path = cached_path(video_id)
     try:
         import requests
     except ImportError:
@@ -62,7 +96,7 @@ def fetch(video_id: str) -> Path | None:
         if response.status_code != 200 or len(response.content) < 2000:
             continue
         try:
-            _square_cover(response.content).save(path, "PNG")
+            _save(_square_cover(response.content), path)
         except Exception:
             continue
         return path
