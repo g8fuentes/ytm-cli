@@ -1,10 +1,10 @@
 """The settings modal, opened with ctrl+s in place of the command palette."""
 
 from textual.app import ComposeResult
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Static
+from textual.widgets import Button, Input, Label, Static, Switch
 
 from . import config, download
 
@@ -18,6 +18,8 @@ class SettingsScreen(ModalScreen):
     #box Label { padding: 1 0 0 0; }
     #hint { color: $text-muted; }
     #danger { padding: 1 0 0 0; }
+    #transparency { height: auto; padding: 1 0 0 0; }
+    #transparency Label { padding: 1 1 0 0; }
     Button { margin: 1 1 0 0; }
     """
 
@@ -36,9 +38,17 @@ class SettingsScreen(ModalScreen):
                 id="hint",
             )
             yield Button("Save folder", id="save", variant="primary")
+            with Horizontal(id="transparency"):
+                yield Switch(value=config.transparent(), id="transparent")
+                yield Label("Transparent background (shows a translucent terminal through)")
             yield Static(Content(""), id="danger")
             yield Button("Clear all downloads", id="cleardl", variant="warning")
             yield Button("Reset everything", id="reset", variant="error")
+
+    def on_switch_changed(self, event: Switch.Changed) -> None:
+        if event.switch.id == "transparent":
+            config.set_transparent(event.value)
+            self.app.apply_transparency(event.value)
 
     def action_dismiss_screen(self) -> None:
         self.dismiss(None)

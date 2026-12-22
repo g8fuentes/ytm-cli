@@ -33,6 +33,17 @@ def save_settings(values: dict) -> None:
     settings_file().write_text(json.dumps(values, indent=2) + "\n")
 
 
+def transparent() -> bool:
+    """Whether the app leaves its background to the terminal's own."""
+    return bool(load_settings().get("transparent", False))
+
+
+def set_transparent(on: bool) -> None:
+    values = load_settings()
+    values["transparent"] = bool(on)
+    save_settings(values)
+
+
 def default_music_dir() -> Path:
     return data_dir() / "music"
 

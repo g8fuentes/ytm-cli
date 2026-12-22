@@ -255,6 +255,14 @@ The library runs to thousands of tracks, so:
 
 - **Download folder** — where new downloads go. Files already downloaded keep
   playing from where they are, because the library stores absolute paths.
+- **Transparent background** — a switch, applied at once and remembered. The
+  app stops painting its own background and leaves the terminal's showing, so a
+  translucent terminal (kitty's `background_opacity`, a blurred compositor
+  window) stays see-through behind the player. Text, borders, highlights, the
+  seek bar and the album art keep the theme's colours; it works with any of the
+  themes. Under the hood Textual is told not to turn the terminal's default
+  colour into a solid one (`ansi_color`), and the main widgets paint
+  `ansi_default`.
 - **Clear all downloads** — deletes every downloaded file.
 - **Reset everything** — back to a fresh install: downloads, library, artwork,
   settings and login.

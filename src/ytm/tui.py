@@ -44,7 +44,7 @@ try:
 except Exception:
     CoverImage = None
 
-from . import art, auth, download, library, lyrics, notify, player, search, sync, themes
+from . import art, auth, config, download, library, lyrics, notify, player, search, sync, themes
 from .help_screen import HelpScreen
 from .lyrics_view import LyricsView
 from .settings_screen import SettingsScreen
@@ -247,6 +247,18 @@ class YtmApp(App):
     #syncbar { width: 1fr; }
     #search { dock: bottom; display: none; border: round $accent; }
     #search.visible { display: block; }
+
+    /* transparent background: these paint the terminal's default colour, so a
+       translucent terminal (kitty background_opacity, a compositor) shows
+       through; text, borders, highlights and the seek bar keep the theme */
+    App.-transparent Screen,
+    App.-transparent #topbar, App.-transparent Tabs, App.-transparent Tab,
+    App.-transparent #switcher, App.-transparent #library,
+    App.-transparent OptionList, App.-transparent LyricsView,
+    App.-transparent #now, App.-transparent #nowtext, App.-transparent #art,
+    App.-transparent #sync, App.-transparent #search, App.-transparent #keyhint {
+        background: ansi_default;
+    }
     """
 
     BINDINGS = [
@@ -334,6 +346,7 @@ class YtmApp(App):
         if themes.saved() in self.available_themes:
             self.theme = themes.saved()
         self.theme_changed_signal.subscribe(self, self.on_theme_change)
+        self.apply_transparency(config.transparent())
         self.query_one("#playlists", OptionList).border_title = Content("playlists")
         self.query_one("#queue", OptionList).border_title = Content("queue")
         self.load_playlists()
@@ -343,6 +356,20 @@ class YtmApp(App):
         self.query_one("#playlists", OptionList).focus()
         if not auth.is_logged_in():
             self.notify("Not logged in. Run 'ytm auth login', then press s.", timeout=6)
+
+    def apply_transparency(self, on: bool) -> None:
+        """Leave the background to the terminal, or paint the theme's.
+
+        Textual normally converts the terminal's "default colour" into a solid
+        RGB from its own palette, which is what hides a translucent terminal;
+        ansi_color=True turns that conversion off. The theme's colours are RGB
+        already, so they come out unchanged.
+        """
+        self.set_class(on, "-transparent")
+        self.ansi_color = True if on else None
+        # a class on the App does not restyle screens underneath a modal (the
+        # switch lives in the settings modal), so reapply the stylesheet to all
+        self.refresh_css(animate=False)
 
     def on_unmount(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -674,8 +701,9 @@ class YtmApp(App):
     def follow_lyrics(self) -> None:
         """Ten times a second while the Lyrics tab is open: estimate where the
         song is from the last poll and move the highlight."""
-        if self.query_one("#switcher", ContentSwitcher).current != "lyrics":
-            return
+        switcher = self.query("#switcher")
+        if not switcher or switcher.first(ContentSwitcher).current != "lyrics":
+            return  # another tab, or the app is closing and the widgets are gone
         position, at, stopped = self.song_clock
         if not stopped:
             position += time.monotonic() - at
