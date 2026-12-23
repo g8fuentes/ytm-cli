@@ -29,7 +29,9 @@ python3.pkgs.buildPythonApplication {
     python3.pkgs.textual-image
     python3.pkgs.pillow
     python3.pkgs.requests
-  ];
+  ]
+  # Bluetooth buttons and media keys, which arrive over D-Bus
+  ++ lib.optional stdenv.isLinux python3.pkgs.dbus-fast;
 
   nativeBuildInputs = [ makeWrapper ];
 

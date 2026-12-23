@@ -44,7 +44,20 @@ try:
 except Exception:
     CoverImage = None
 
-from . import art, auth, config, download, library, lyrics, notify, player, search, sync, themes
+from . import (
+    art,
+    auth,
+    config,
+    download,
+    library,
+    lyrics,
+    media,
+    notify,
+    player,
+    search,
+    sync,
+    themes,
+)
 from .help_screen import HelpScreen
 from .lyrics_view import LyricsView
 from .settings_screen import SettingsScreen
@@ -313,6 +326,8 @@ class YtmApp(App):
         self.retried_streams: set[str] = set()
         # one pool for the whole app, so the cap holds however many requests pile up
         self.pool = ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS)
+        # Bluetooth buttons and media keys
+        self.media = media.MediaControls(self.media_command)
 
     def compose(self) -> ComposeResult:
         # Tabs + ContentSwitcher rather than TabbedContent, which has no room for
@@ -351,6 +366,7 @@ class YtmApp(App):
         self.query_one("#queue", OptionList).border_title = Content("queue")
         self.load_playlists()
         self.set_interval(POLL_SECONDS, self.poll_player)
+        self.run_worker(self.media.start(), group="media", exit_on_error=False)
         self.set_interval(0.1, self.follow_lyrics)
         self.query_one("#lyrics", LyricsView).show_message("Nothing playing.")
         self.query_one("#playlists", OptionList).focus()
@@ -372,6 +388,7 @@ class YtmApp(App):
         self.refresh_css(animate=False)
 
     def on_unmount(self) -> None:
+        self.media.stop()
         self.pool.shutdown(wait=False, cancel_futures=True)
         player.quit()
 
@@ -520,6 +537,8 @@ class YtmApp(App):
         heading: str | None,
         track: library.Track | None = None,
     ) -> None:
+        # before the early return: the buttons work with a dialog open too
+        self.update_media(snap, video_id, track)
         found = self.query(NowPlaying)
         if not found:
             return
@@ -542,6 +561,26 @@ class YtmApp(App):
             self.load_lyrics(video_id)
         if video_id and video_id != self.announced_for and _is_playing(snap):
             self.maybe_announce(video_id, snap, track)
+
+    def update_media(self, snap: dict, video_id: str | None, track: library.Track | None) -> None:
+        """Tell headsets, desktops and status bars what is playing."""
+        song = None
+        if video_id and _is_playing(snap):
+            cover = art.cached_path(video_id)
+            song = media.Song(
+                video_id=video_id,
+                title=(track.title if track else snap.get("title")) or "ytm",
+                artist=track.artist if track else None,
+                album=(track.album if track else None) or snap.get("album"),
+                duration=(track.duration_s if track else None) or int(snap.get("duration") or 0),
+                art_url=cover.as_uri() if cover.exists() else None,
+            )
+        self.media.update(
+            song,
+            bool(snap.get("paused")),
+            snap.get("position") or 0.0,
+            (snap.get("volume") or 0) / 100,
+        )
 
     def maybe_announce(self, video_id: str, snap: dict, track: library.Track | None) -> None:
         """System notification for a new song, once there is a real title.
@@ -924,6 +963,20 @@ class YtmApp(App):
         self.last_stream = None
         if player.is_running():
             player.prev_track()
+
+    def media_command(self, command: str) -> None:
+        """A Bluetooth button or a media key, same as the keystroke for it."""
+        if command == "next":
+            self.action_next_track()
+        elif command == "previous":
+            self.action_prev_track()
+        elif command == "play_pause":
+            self.action_play_pause()
+        elif player.is_running():
+            player.play_pause(command == "pause")
+        # a headset picks play or pause for its next press from the state it was
+        # last told, so report the new one now rather than at the next poll
+        self.poll_player()
 
     def action_volume_up(self) -> None:
         self.nudge_volume(+5)

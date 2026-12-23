@@ -47,7 +47,7 @@
                 ps.textual-image
                 ps.pillow
                 ps.requests
-              ]))
+              ] ++ pkgs.lib.optional pkgs.stdenv.isLinux ps.dbus-fast))
               pkgs.mpv
               pkgs.ffmpeg
               pkgs.yt-dlp
