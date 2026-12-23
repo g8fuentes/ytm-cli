@@ -30,6 +30,8 @@ dependencies = [
   "textual-image>=0.8",
   "pillow>=10",
   "requests>=2.31",
+  # Bluetooth buttons and media keys, which arrive over D-Bus
+  "dbus-fast>=2.46; sys_platform == 'linux'",
 ]
 
 [project.optional-dependencies]

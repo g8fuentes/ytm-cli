@@ -61,6 +61,7 @@ To update: `pipx upgrade ytm-cli` (or `pip install -U` the same URL).
 - **ytmusicapi** for search and account data (playlists, liked songs)
 - **mpv** runs as a daemon, driven over its JSON IPC socket, and dies with the app
 - **yt-dlp** both streams (through mpv's `ytdl_hook`) and downloads for offline
+- **dbus-fast** connects Bluetooth buttons and media keys (Linux)
 - **textual** draws the interface, **textual-image** the album art
 
 Downloads land in `$XDG_DATA_HOME/ytm-cli/music/` (changeable in settings), with
@@ -138,6 +139,22 @@ bars to the square cover, and is cached under `$XDG_DATA_HOME/ytm-cli/art/`.
 | `ctrl+s` | settings |
 | `ctrl+t` | themes |
 | `q` | quit, which stops the music too |
+
+### Bluetooth buttons and media keys
+
+On Linux, the play, pause, next and previous buttons of a Bluetooth headset,
+speaker or car control the player, whichever window has the focus. ytm registers
+with BlueZ directly, so it needs no `mpris-proxy` and no key bindings in your
+window manager, and devices with a display get the title, artist and album.
+**Stop** pauses, so that it does not cost you the queue.
+
+It holds the buttons while a song is loaded, paused ones included, and lets go
+when the queue is empty or ytm closes. BlueZ gives the buttons to one player at a
+time, so if another one registered first, they stay with it.
+
+ytm is also a regular MPRIS player (`org.mpris.MediaPlayer2.ytm`), so desktop
+media controls, status bars and `playerctl` see it, and the keyboard's media keys
+work wherever those are set up.
 
 ### Themes (`ctrl+t`)
 
